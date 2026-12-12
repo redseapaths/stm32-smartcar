@@ -1998,37 +1998,51 @@ static int8_t fork_run(uint8_t branch)
  * 所有距离都是待现场校准的初值：跑一趟看串口打的实际 cm，把表里的数字
  * 改成实测值，不要改代码逻辑。 */
 
-/* 三叉走哪个分支：0=直行 1=右分支 2=左分支 */
+/* 三叉走哪个分支（逻辑方向：1=右 2=左 0=直行）。镜像是作用在角度上的，
+ * 镜像赛道下同一个逻辑分支会自动跑成物理上相反的那个口。 */
 #define FORK_BRANCH  1u
 
 /* 特殊段号（改路线时只改这里 + 下面的 LEGS 表） */
-#define LEG_FORK     2
+#define LEG_FORK     4
 #define LEG_GRID     6
-#define LEG_RING1    9
-#define LEG_RING2   11
-#define LEG_SPRINT  12
-#define LEG_END     13
+#define LEG_RING1   12
+#define LEG_RING2   14
+#define LEG_SPRINT  16
+#define LEG_END     17
 
 typedef struct {
     uint16_t cm;      /* 这一段要走多少厘米 */
     int16_t  turn;    /* 段末转角，+ 右 / - 左 / 0 不转 */
 } Leg;
 
+/* 按 2026-12-12 决赛赛道总图（CAD 1:1，标定 S = 1.83 px/cm）重算：
+ *   起点框 30x50 -> 出框向北 50 -> 45 度倒角 15.5 -> 向东 226 到三叉
+ *   -> 三叉 3 选 1（偏 30 度）-> 主直道 / 允许离道区 150x30
+ *   -> 九宫格（菱形边 120 = 3 格 x 40）-> 出口缺口 30 宽 x 80 高
+ *   -> 直角楼梯 62 / 140 -> 双线并行 + 虚线（竖线 140 高，宽 75）
+ *   -> 三角形环岛 x2（边长 50，车在角上转 60 或 72 度，用激进 PID 咬线走）
+ *   -> 冲刺 / 回程直道 707（横穿全场底部，向西）-> 终点（回到起点框）
+ * 数字都是 CAD 实测，长段误差约 +-3%；现场跑一趟按串口打的实际 cm 微调。
+ * 只改这张表的数字，不要改下面的逻辑。 */
 static const Leg LEGS[] = {
 /*  段   cm   turn */
-    {  70,     0 },   /*  1 起点框 -> 三叉 */
-    {   0,     0 },   /*  2 三叉（分支见 FORK_BRANCH） */
-    {  45,     0 },   /*  3 三叉出口 */
-    {  55,     0 },   /*  4 允许离道区（按码盘跑） */
-    {  45,     0 },   /*  5 进格前 */
-    {   0,     0 },   /*  6 九宫格（planner 自己走） */
-    {  35,     0 },   /*  7 出格 */
-    { 120,     0 },   /*  8 双线并行 + 虚线 */
-    { 160,     0 },   /*  9 三角形 1（旧环岛代码） */
-    {  40,     0 },   /* 10 环岛 1 -> 环岛 2 */
-    { 160,     0 },   /* 11 三角形 2（旧环岛代码） */
-    { 260,     0 },   /* 12 冲刺直道 */
-    {   0,     0 },   /* 13 终点 */
+    {  50,   +45 },   /*  1 起点框出来向北 50（图上标 50.00） */
+    {  15,   +45 },   /*  2 45 度倒角 15.5，再转回向东 */
+    { 226,     0 },   /*  3 向东 226 到三叉口 */
+    {   0,     0 },   /*  4 三叉 3 选 1（分支 FORK_BRANCH，转角 FORK_DEG） */
+    { 150,     0 },   /*  5 主直道 150x30（允许离道区） */
+    {   0,     0 },   /*  6 九宫格（planner 自己走：45 度进格 + 绕 3 格 + 出格） */
+    {  30,   +90 },   /*  7 出格缺口 30 宽（向东） */
+    {  80,   -90 },   /*  8 缺口 80 高（向南） */
+    {  62,   -90 },   /*  9 向东 62 接双线 */
+    { 140,   +90 },   /* 10 双线并行 + 虚线干扰（竖线 140 高） */
+    {  75,     0 },   /* 11 向东 75 进环岛 */
+    { 260,     0 },   /* 12 三角形环岛 1（激进 PID 咬线，周长现场定） */
+    {  10,     0 },   /* 13 环岛 1 -> 环岛 2 的连接 */
+    { 260,     0 },   /* 14 三角形环岛 2 */
+    {  15,   +90 },   /* 15 下到底部回程直道 */
+    { 707,     0 },   /* 16 冲刺直道 707（向西横穿全场） */
+    {   0,     0 },   /* 17 终点 */
 };
 
 #define LEG_N ((int)(sizeof(LEGS) / sizeof(LEGS[0])))
@@ -2040,8 +2054,7 @@ typedef struct {
 } Zone;
 
 static const Zone ZONES[] = {
-    { 4, RM_BLIND },   /* 允许离道区：不看线，按码盘走 */
-    { 8, RM_DUAL  },   /* 双线 + 虚线：掉线只保持直行 */
+    { 10, RM_DUAL },   /* 双线并行 + 虚线干扰：掉线只保持直行，别被虚线带跑 */
 };
 #define ZONE_N ((int)(sizeof(ZONES) / sizeof(ZONES[0])))
 
@@ -2055,11 +2068,11 @@ static uint8_t zone_mode(uint8_t seg)
 static const char *leg_name(uint8_t seg)
 {
     switch (seg) {
-    case LEG_FORK:   return "3-way: take branch";
+    case LEG_FORK:   return "3-way fork (take branch)";
     case LEG_GRID:   return "9-grid planner";
-    case LEG_RING1:  return "triangle 1 (ring code)";
-    case LEG_RING2:  return "triangle 2 (ring code)";
-    case LEG_SPRINT: return "finish straight (sprint)";
+    case LEG_RING1:  return "ring island 1 (aggressive PID)";
+    case LEG_RING2:  return "ring island 2 (aggressive PID)";
+    case LEG_SPRINT: return "sprint straight 707 (west)";
     case LEG_END:    return "FINISH";
     default:         return "follow line";
     }
