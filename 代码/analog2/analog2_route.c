@@ -115,7 +115,9 @@ static float g_trim_cm = 0.0f;
 /* 115200 = USB-TTL 直连（默认）；换决赛那块 9600 蓝牙就把它改成 9600u。
  * BRR 按 72MHz 自动算，不用再手填 0x271。 */
 #define UART_BAUD        115200u
-#define UART_BRR         ((uint16_t)((72000000u + 8u * UART_BAUD) / (16u * UART_BAUD)))
+/* BRR = (fck/baud) 的 12.4 定点值（= USARTDIV*16）：115200 -> 625 = 0x271
+ * 原来写 (72000000+8*baud)/(16*baud) 会丢掉小数位，只剩 39 = 0x27。 */
+#define UART_BRR         ((uint16_t)((72000000u + (UART_BAUD >> 1)) / UART_BAUD))
 
 /* ---------- 丢线 / 路口 ---------- */
 #define LOST_MS          300u      /* 宽限丢线多久开始处理 */
@@ -239,8 +241,11 @@ static void led_set(int on)
 static void motor_gpio_dir(void)
 {
     RCC->APB2ENR |= RCC_APB2ENR_IOPBEN;
-    /* PB5..PB8 = 推挽输出 50MHz（CRL nibble 5..8 全 3） */
-    GPIOB->CRL = (GPIOB->CRL & ~(0xFFFFu << 20)) | (0x3333u << 20);
+    /* PB5/PB6/PB7 = 推挽输出 50MHz（CRL nibble 5..7） */
+    GPIOB->CRL = (GPIOB->CRL & ~(0xFFFu << 20)) | (0x333u << 20);
+    /* PB8 = 推挽输出 50MHz（CRH nibble 0）。引脚 8 在 CRH 不在 CRL，
+     * 原来只写 CRL 漏了它，BIN2 一直是浮空输入，右轮方向根本设不动。 */
+    GPIOB->CRH = (GPIOB->CRH & ~0x0000000Fu) | 0x00000003u;
     GPIOB->BRR = (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
 }
 
@@ -330,8 +335,10 @@ static void enc_init(void)
     GPIOB->CRL = (GPIOB->CRL & ~0x000000FFu) | 0x00000088u;
     GPIOB->BSRR = (1u << 0) | (1u << 1);
 
-    /* EXTI0/EXTI1 都选 PB 口（复位值就是 PB，显式写一遍） */
-    AFIO->EXTICR[0] &= ~0x00FFu;
+    /* EXTI0/EXTI1 必须显式选 PB 口：EXTICR 复位值是 0 = PA，
+     * 清成 0 之后再没置 1，PB0/PB1 的边沿永远进不了 EXTI0/EXTI1，
+     * 右编码器一直是 0 —— 这就是「跑一下就 STALL」的根因。 */
+    AFIO->EXTICR[0] = (AFIO->EXTICR[0] & ~0x00FFu) | 0x0011u;
     EXTI->IMR  |= (1u << 0) | (1u << 1);
     EXTI->RTSR |= (1u << 0) | (1u << 1);
     EXTI->FTSR |= (1u << 0) | (1u << 1);
