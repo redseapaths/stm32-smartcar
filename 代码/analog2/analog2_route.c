@@ -1,84 +1,230 @@
 /* ============================================================
  *  analog2_route.c - 决赛纯灰度版：里程表 + 九宫格规划器 + 镜像接口
  *
- *  设计（2026-12-12 用户指令，基于 analog_route.c 重构）：
- *    1. 放弃旧决赛工程（D:\work\finals，CMake + 视觉），全部改用 Keil 工程
- *    2. 视觉放弃，只用八路灰度（CD4051 八选一 + ADC1_IN3 模拟量）
- *    3. 里程表按新赛道重写：起点框 -> 三叉(3选1) -> 允许离道区 -> 九宫格
- *       -> 双线并行+虚线 -> 环岛 x2 -> 冲刺直道 -> 终点
- *    4. 九宫格沿用旧 planner（4x4 节点 / 状态空间代价表 / 绕圈只转 3 次）
- *    5. 镜像接口：MIRROR_DEFAULT=1 时，里程表里所有转向左右翻转
- *    6. 基础速度 520
+ *  设计：
+ *    1. Keil 工程（analog2.uvprojx）开发，不依赖 CubeMX
+ *    2. 纯八路灰度（CD4051 八选一 + ADC1_IN3 模拟量），无视觉
+ *    3. 路线由普通/镜像两张里程表按 g_mirror 自动选择；九宫格沿用旧 planner
+ *       （4x4 节点 / 64 状态代价表 / 绕圈 4 边 + 3 次 90 度）
+ *    4. 镜像接口：MIRROR_DEFAULT 或上电按 m 切换；所有转向只在
+ *       turn_exec() 一处左右翻转
+ *    5. 基础速度 520
  *
- *  硬件（2026-12-12 决赛扩展板 JiaYou 接线，旧 analog_route.c 的引脚全部作废）：
+ *  硬件（决赛扩展板）：
  *    PA6  TIM3_CH1 PWM 右轮      PA7  TIM3_CH2 PWM 左轮
  *    PB6/PB5  左轮 AIN1/AIN2     PB7/PB8  右轮 BIN1/BIN2
  *    PA15/PB3 左编码器（TIM2 部分重映射，编码器模式 3，硬件四倍频）
  *    PB0/PB1  右编码器（EXTI0/EXTI1 双边沿，软件四倍频）
  *    PA4/PA5/PA8  CD4051 地址 AD0/AD1/AD2    PA3 = ADC1_IN3（灰度 OUT）
- *    PA9/PA10  USART1 8N1（波特率见 UART_BAUD）   PC13 LED（低电平亮）
- *    PA0 在这块板上硬连 3.3V，绝不能当输入或输出用
- *    PA13/PA14 只留 SWD（上电就关 JTAG，因为 PA15/PB3 是 JTDI/JTDO）
- *    TB6612 的 STBY 硬接 5V：急停只能 PWM=0 + 四个方向脚全低
+ *    PA9/PA10  USART1 调试口（总开关 UART_DEBUG_EN 默认 0=关闭）  PC13 LED（低电平亮）
+ *    PB10/PB11 MPU6050 软件 I2C（SCL/SDA），只给原地转向做偏航角闭环；
+ *              模块 VCC=3.3V、GND、AD0 接地(地址 0x68)，外接上拉由模块自带
+ *    PA0 硬连 3.3V，不能当 IO；PA13/PA14 只留 SWD（上电关 JTAG）
+ *    TB6612 的 STBY 硬接 5V；停车 = PWM=0 且 IN1=IN2=高（短接制动）
  *
- *  串口命令：
- *    g    立刻开始
- *    c    观察模式（只看八路 ADC、白度与偏差）
- *    k    标定（3 秒内把车横着扫过白线）
- *    t    电机自检
- *    m    切换镜像（左/右赛道），上电倒计时内按
- *    x    急停（600ms 内连按两次，防噪声）
- *    p    暂停 / 继续
- *    s12  从第 12 个元素开始跑
- *    o12  只跑第 12 个元素
+ *  串口调试（仅 UART_DEBUG_EN=1 时存在；默认关闭，以下命令均不生效）：
+ *    上电等待窗口（AUTO_START_MS）内任意键取消自动起跑，随后：
+ *      g 立刻开始          l 打印完整路线表     k 标定（扫过白线）
+ *      c 观察模式          t 电机自检           m 切换镜像
+ *      s<段> 从该段开始    o<段> 只跑该段
+ *      n 切换里程来源（双轮/单轮）  y 原地 4x90 度测试
+ *      q/r 单轮测试  w 分档测试  d 双轮测试  i 静态自检  z 编码器符号自检
+ *      u 陀螺仪监视/重新标定（内: z 归零 yaw / c 静止重标 bias / s 翻转向符号 / x 退出）
+ *      a/b 翻左右编码器符号  e/f 翻左右电机方向  x 连按两次中止
+ *    运行中：p 暂停/继续；x 在 600ms 内连按两次中止。
  *
  *  转向符号：+ 右转（顺时针），- 左转（逆时针）。
- *  里程表里写的角度都是"左赛道"的值；镜像只在 turn_exec() 一处翻号，
- *  其余代码（含九宫格 planner 的 90/45 度）不用改。
+ *  里程表分普通 LEGS_NORMAL / 镜像 LEGS_MIRROR 两张，由 g_mirror 自动选表；
+ *  两表段号一致，转向角仍只在 turn_exec() 一处按 g_mirror 翻号。
  * ============================================================ */
 
 #include "stm32f10x.h"
 #include <math.h>
 
+/* ---------- 串口调试总开关 ----------
+ * 0 = 关闭全部串口调试：不初始化 USART1/PA9/PA10，不读按键命令，不写日志，
+ *     不上报遥测；所有 uart_* / boot_tx_* / runlog_* 调用在编译期直接消失。
+ *     上电自动立即跑，仅保留 LED 闪码与停车保护。
+ * 1 = 恢复原来的串口日志、菜单命令、陀螺监视与暂停/中止功能。
+ * 改回 1 即可恢复调试；关闭期间下列调用都无运行时开销。 */
+#define UART_DEBUG_EN    0
+
+/* 编译时间戳：两次开机打印不一样 = 烧进去的不是同一个 bin */
+#if UART_DEBUG_EN
+static const char BUILD_STAMP[] = __DATE__ " " __TIME__;
+#endif
+
+/* 上电先进入「编码器里程测试模式」，发 x 退出后进入正常菜单。
+ * 标定编码器 / 排查丢脉冲时设 1；正常比赛设 0。 */
+#define ODO_TEST_BOOT   0
+
 static void delay_ms(uint32_t ms);
 static void motor_set(int32_t right, int32_t left);
 static void motor_stop(void);
 static void odom_take2(float *lcm, float *rcm);
+static uint8_t grid_center_line(void);   /* 第3段途中对准复用九宫格的灰度居中 */
+
+/* ==================== 路线表：改路线 / 改转向只改这里 ==================== */
+
+/* 特殊段号：九宫格那一段在表里的行号（其余段号自动跟着表走） */
+#define LEG_GRID     8
+
+typedef struct {
+    uint16_t cm;      /* 这一段要走多少厘米 */
+    int16_t  turn;    /* 段末转角，+ 右 / - 左 / 0 不转 */
+} Leg;
+
+/* 普通赛道里程表（g_mirror=0）：按普通赛道实测填写。
+ * 相对原表只改三处：第 9 段 -2cm、第 10 段 -3cm、第 11 段 +3cm。 */
+static const Leg LEGS_NORMAL[] = {
+/*  #    cm   turn   段落说明 */
+    {  63,   +90 },   /*  1  起点框出框 */
+    {   0,    +0 },   /*  2  空段（占位） */
+    { 228,     0 },   /*  3  主直道 -> 三叉 */
+    {   0,  -120 },   /*  4  三叉：原地左转进入 */
+    {  40,  -140 },   /*  5  三叉短边 */
+    {  78,  -125 },   /*  6  三叉长边 */
+    { 142,     0 },   /*  7  主直道 -> 九宫格 */
+    {   0,     0 },   /*  8  九宫格（planner，cm 被忽略） */
+    {  25,   +90 },   /*  9  出九宫格（普通：27-2） */
+    {  53,   -90 },   /* 10  楼梯段 1（普通：56-3） */
+    {  82,   -90 },   /* 11  楼梯段 2（普通：82+3） */
+    { 130,   +90 },   /* 12  双线并行 */
+    { 110,     0 },   /* 13  双线后直道 */
+    {   0,  +140 },   /* 14  环岛前原地右转 */
+    {  52,   -60 },   /* 15  岛 1 第 1 边（普通循迹）*/
+    {  84,   +72 },   /* 16  岛 1 第 2 边 */
+    {  0,      0 },   /* 17  岛 2 第 3 边（空段） */
+    {  38,   -18 },   /* 18  岛 2 第 4 边（普通循迹）*/
+    {  15,   +80 },   /* 19  出岛转向 */
+    { 715,     0 },   /* 20  冲刺直道 */
+    {   0,     0 },   /* 21  终点 */
+};
+
+/* 镜像赛道里程表（g_mirror=1）：与拆分前的原表逐字相同，不改任何数字。
+ * turn 仍按原表填写，物理左右由 turn_exec() 里的 mir_deg() 翻转。 */
+static const Leg LEGS_MIRROR[] = {
+/*  #    cm   turn   段落说明 */
+    {  63,   +90 },   /*  1  起点框出框 */
+    {   0,    +0 },   /*  2  空段（占位） */
+    { 228,     0 },   /*  3  主直道 -> 三叉 */
+    {   0,  -120 },   /*  4  三叉：原地左转进入 */
+    {  40,  -140 },   /*  5  三叉短边 */
+    {  78,  -125 },   /*  6  三叉长边 */
+    { 142,     0 },   /*  7  主直道 -> 九宫格 */
+    {   0,     0 },   /*  8  九宫格（planner，cm 被忽略） */
+    {  27,   +90 },   /*  9  出九宫格 */
+    {  56,   -90 },   /* 10  楼梯段 1 */
+    {  82,   -90 },   /* 11  楼梯段 2 */
+    { 132,   +90 },   /* 12  双线并行 */
+    { 110,     0 },   /* 13  双线后直道 */
+    {   0,  +140 },   /* 14  环岛前原地右转 */
+    {  52,   -60 },   /* 15  岛 1 第 1 边（普通循迹）*/
+    {  84,   +72 },   /* 16  岛 1 第 2 边 */
+    {  0,      0 },   /* 17  岛 2 第 3 边（空段） */
+    {  38,   -18 },   /* 18  岛 2 第 4 边（普通循迹）*/
+    {  15,   +80 },   /* 19  出岛转向 */
+    { 715,     0 },   /* 20  冲刺直道 */
+    {   0,     0 },   /* 21  终点 */
+};
+
+/* 两张表段数必须一致；段号自动跟着表走：最后一段 = 终点，倒数第二段 = 冲刺直道 */
+#define LEG_N_NORMAL ((int)(sizeof(LEGS_NORMAL) / sizeof(LEGS_NORMAL[0])))
+#define LEG_N_MIRROR ((int)(sizeof(LEGS_MIRROR) / sizeof(LEGS_MIRROR[0])))
+typedef char leg_table_count_must_match[(LEG_N_NORMAL == LEG_N_MIRROR) ? 1 : -1];
+#define LEG_N        LEG_N_NORMAL
+#define LEG_SPRINT   (LEG_N - 1)
+#define LEG_END      (LEG_N)
+
+/* 开机从第几段开始执行（1..LEG_N）。1 = 从头跑，8 = 直接从九宫格开始。
+   ONLY_ELEM=1 时只跑这一段就结束；0 = 从这段一直跑到终点。
+   开机窗口内也能用串口发 s<段> / o<段> 临时覆盖。 */
+#define START_ELEM 1
+#define ONLY_ELEM  0
+
+/* ==================== 禁止 PID 区间表：改盲走 / 岔路只改这里 ==================== */
+
+/* 元素 elem 内 done（cm）落在 [from,to) 时：
+ *   - 偏差 pid 强制清零，只按里程直走；
+ *   - no_scan=1 时该窗口内丢线视为正常：不扫线、不刹车、不累计丢线。
+ * elem 与当前里程表行号一致（1..LEG_N）。 */
+typedef struct { uint8_t elem; float from; float to; uint8_t no_scan; } NoPidZone;
+static const NoPidZone NOPID_ZONES[] = {
+    {  1,  20.0, 999.0, 0u },
+    {  2,  0.0, 999.0, 0u },
+    {  3,  18.0,  88.0, 1u },   /* 盲走区：丢线不扫线 */
+    {  3, 130.0, 150.0, 0u },
+    { 16,  40.0,  55.0, 0u }, 		/* 岔路 */
+};
+#define NOPID_N ((int)(sizeof(NOPID_ZONES) / sizeof(NOPID_ZONES[0])))
+
+/* ==================== 限速区间表：某一段的某几厘米降速 ==================== */
+/* 只影响直行基准速度，不影响原地转（SPEED_TURN）。区间 [from,to)，单位 cm。
+ * 从静止进限速区时前 SLOW_LAUNCH_CM 用 SLOW_LAUNCH_PWM 起步（300 带不动）。 */
+typedef struct { uint8_t elem; float from; float to; uint16_t speed; } SlowZone;
+static const SlowZone SLOW_ZONES[] = {
+    /* 直行限速区：{ 元素号, 起点cm, 终点cm, PWM }，区间 [from,to)，只压低不抬高。 */
+    {  3u,  0.0f,  20.0f, 320u },   /* 第 3 段前 20cm 限速 320 */
+    { 15u,  0.0f, 999.0f, 520u },   /* 第 15 段全段限速 520 */
+    {  0u, 0.0f, 0.0f, 0u },        /* 占位行：elem 0 永不匹配，开机打印按 SLOW_N-1 计数 */
+};
+#define SLOW_N ((int)(sizeof(SLOW_ZONES) / sizeof(SLOW_ZONES[0])))
+#define SLOW_LAUNCH_CM   3.0f
+#define SLOW_LAUNCH_PWM  420
+
+/* 第3段途中灰度对准：累计前进到该里程时停车，用八路灰度原地小脉冲把白线拉回正中，
+ * 只做一次，之后继续走完本段。近距离调整复用 grid_center_line() 的容差/PWM/脉冲参数。 */
+#define SEG3_GRAY_ALIGN_CM  15.0f
 
 /* ==================== 一、可调参数 ==================== */
 
 /* ---------- 镜像接口 ---------- */
-/* 0 = 左赛道（默认），1 = 右赛道（所有转向左右翻转）。
- * 上电 1 秒倒计时内按 m 可临时切换，LED 双闪表示镜像打开。 */
-#define MIRROR_DEFAULT   0
+/* 0 = 普通赛道，使用 LEGS_NORMAL；1 = 镜像赛道，使用 LEGS_MIRROR 且所有转向左右翻转。
+ * 上电等待窗口（AUTO_START_MS）内按 m 可临时切换。 */
+#define MIRROR_DEFAULT  1
 
 /* ---------- 底盘标定 ---------- */
-#define ENC_PER_CM       1881.3f   /* 计数/厘米：2026-12-12 v28 实车标定（决赛扩展板，推车 100cm 反算） */
+#define ENC_PER_CM_L     2682.0f  /* 左轮 计数/厘米：2026-12-13 推车 100cm 实测 268205 counts */
+#define ENC_PER_CM_R     2656.0f  /* 右轮 计数/厘米：2026-12-13 推车 100cm 实测 265598 counts */
+#define ENC_PER_CM       2669.0f  /* 左右平均，只用于诊断打印；里程一律走 _L/_R */
 #define WHEEL_BASE_CM    12.8f    /* 左右轮中心距 */
-#define TURN_SCALE       1.00f     /* 转角修正：v28 用纯几何 WHEEL_BASE*0.0174533/deg（PIVOT_GAIN 100），不再乘经验系数 */
-#define RIGHT_INVERT     0        /* v28：决赛板右轮方向不取反 */
-#define LEFT_INVERT      0        /* v28：决赛板左轮方向不取反 */
-#define ENC_RIGHT_SIGN   (-1)   /* v28：enc_right_cm = -raw/ENC_PER_CM */
+#define TURN_SCALE_LEFT  0.85f    /* 左转（物理逆时针）转角系数：1.00=纯几何，实测偏大改小 */
+#define TURN_SCALE_RIGHT 0.85f    /* 右转（物理顺时针）转角系数。
+                                   * turn_exec() 先 mir_deg()，turn_deg()/scan_rot() 收到的
+                                   * deg/dir 已是物理方向，按符号选系数即自动兼容镜像 */
+#define RIGHT_INVERT     0        /* 1 = 右轮电机方向取反 */
+#define LEFT_INVERT      0        /* 1 = 左轮电机方向取反 */
+#define ENC_RIGHT_SIGN   (-1)     /* 右轮原始计数符号（推车前进为负时取 -1） */
+#define ENC_LEFT_SIGN    (+1)     /* 左轮原始计数符号（推车前进为正时取 +1） */
 
-#define ENC_LEFT_SIGN    (-1)   /* v28：enc_left_cm = -raw/ENC_PER_CM（两个轮子都是负号） */
+/* 运行时可调的四个方向开关（上电 READY 里按 a/b/e/f 翻转，用来现场对方向） */
+static uint8_t g_inv_l = LEFT_INVERT;
+static uint8_t g_inv_r = RIGHT_INVERT;
+/* 里程表用哪一路：0 = 双轮平均，1 = 仅右轮，2 = 仅左轮 */
+static uint8_t g_odo_src = 0;
+static int8_t  g_esl   = ENC_LEFT_SIGN;
+static int8_t  g_esr   = ENC_RIGHT_SIGN;
 
 /* ---------- 速度（基础速度 520） ---------- */
-#define SPEED_BASE       520       /* 直行基准 PWM */
-#define SPEED_TURN       520       /* 原地转 */
-#define SPEED_MIN        260       /* 快到位降速 */
-#define WHEEL_MIN        150       /* 内侧轮最低速，别停死被拖（v28 直行 wmn=150） */
+#define SPEED_BASE       720       /* 直行基准 PWM */
+#define SPEED_TURN       720       /* 原地转 */
+#define SPEED_MIN        300       /* 快到位降速 */
+#define WHEEL_MIN        320       /* 内侧轮最低速，避免停死被拖 */
 #define DECEL_CM         10.0f     /* 剩这么多厘米开始减速 */
+#define GRID_TAIL_DECEL_CM  21.0f  /* 九宫格格边专用：距格边终点多少cm开始从SPEED_BASE连续降到SPEED_MIN */
+#define PID_TAIL_CM      10.0f   /* last cm of every element: PID off, go straight into the turn */
 #define SPEED_LAST       999       /* 冲刺段 PWM */
 
-/* ---------- 不停车转弯（原固件方案，TURN_ROLL=1 才启用）----------
- * 到拐点不刹车，外轮快、内轮慢，一边走一边画弧，弧走完正好转够角度。
- * 代价：转弯中车在前进，所以要 TURN_ROLL_ADV 提前开转，走过的距离从下一元素里扣（g_trim_cm）。 */
-#define TURN_ROLL        0         /* 0 = 停车原地转（v1.4.2 实车结论） 1 = 不停车边走边转 */
-#define TURN_ROLL_R      11.9f     /* 弧线半径：v28 HALF 档内轮=外轮*3/10，反算 R=11.9cm（2026-12-08 实测） */
-#define TURN_ROLL_PWM    358       /* 中心线速度：v28 外轮 550 / 内轮 165 反算（R=11.9 时 550/1.538） */
+/* ---------- 不停车转弯（TURN_ROLL=1 才启用）----------
+ * 到拐点不刹车，外轮快、内轮慢，边走边画弧。
+ * 转弯中车会前进，所以用 TURN_ROLL_ADV 提前开转，已走距离从下一元素扣除（g_trim_cm）。 */
+#define TURN_ROLL        0         /* 0 = 停车原地转（默认） 1 = 不停车边走边转 */
+#define TURN_ROLL_R      11.9f     /* 弧线半径 cm（按内轮 = 外轮*3/10 反算） */
+#define TURN_ROLL_PWM    358       /* 中心线速度（外轮 550 / 内轮 165 反算） */
 #define TURN_ROLL_ADV    10.0f     /* 提前量 cm */
-#define TURN_SCALE_ROLL  1.00f     /* 弧线转弯的角度修正 */
-#define TURN_TRIM_NEXT   1         /* 1 = 把转弯中已前进的距离从下一元素里扣掉 */
+#define TURN_SCALE_ROLL  1.00f     /* 弧线角度修正（仅 TURN_ROLL=1 使用；
+                                    * 默认的停车原地转请改 TURN_SCALE_LEFT/RIGHT） */
+#define TURN_TRIM_NEXT   1         /* 1 = 把转弯中已前进的距离从下一元素扣除 */
 
 /* 转弯时已经走出去的“沿新方向”距离，由 turn_roll 填，下一元素开头消耗 */
 static float g_trim_cm = 0.0f;
@@ -91,14 +237,22 @@ static float g_trim_cm = 0.0f;
 #define STEER_MAX        400
 #define STEER_SIGN       (+1)
 
-/* 环岛 / 三角形：沿用之前的环岛代码——不拆段、不靠里程拐弯，
- * 用一套激进的 PID 咬住白线走完固定长度（长度写 LEGS[] 里那一段的 cm）。 */
-#define RING_KP          14.0f
-#define RING_KD          16.0f
-#define RING_STEER_MAX   620
-#define RING_WHEEL_MIN   60
-#define RING_BOOST       140
-#define RING_SPEED       280
+/* ---------- 环岛段：已取消，不把任何段设为环岛段 ----------
+ * is_ring_elem() 恒返回 0：所有段一律使用普通段的参数。
+ * 下面的激进 PID 参数只保留作历史配置，不再有任何段会走该分支。 */
+#define RING_KP         14.0f
+#define RING_KD         16.0f
+#define RING_STEER_MAX  620
+#define RING_WHEEL_MIN  60
+#define RING_BOOST      140
+#define RING_BOOST_E    25
+#define RING_SPEED      SPEED_BASE
+
+static uint8_t is_ring_elem(int elem_no)
+{
+    (void)elem_no;
+    return 0u;
+}
 
 /* ---------- 八路灰度：CD4051 八选一 + ADC1_IN3 ---------- */
 #define SENSOR_N         8
@@ -108,20 +262,29 @@ static float g_trim_cm = 0.0f;
 #define MUX_AD2_PIN      8         /* PA8 = 4051 地址 AD2 */
 #define ADC_CH           3         /* PA3 = ADC1_IN3（灰度 OUT） */
 #define CAL_MIN_SPAN     300       /* 白线-蓝底 至少差这么多 ADC，否则这路算废 */
-#define LINE_V           300       /* 白度 >= 300 才认为这一路压在线上 */
+#define LINE_V           400       /* 判「压到白线」的白度门槛：越高越容易判丢线。
+                                     400 = 蓝底到白线的 40%（raw 约 2350/3800），
+                                     蓝底噪声（白度 0-100）不会被当成线；
+                                     上限 700，且不宜超过 JUNC_V(550) */
 #define SCAN_ANY_V       120       /* 找线用更灵敏的门槛 */
 
-/* ---------- 串口 ---------- */
-/* 115200 = USB-TTL 直连（默认）；换决赛那块 9600 蓝牙就把它改成 9600u。
- * BRR 按 72MHz 自动算，不用再手填 0x271。 */
-#define UART_BAUD        115200u
+#if UART_DEBUG_EN
+/* 蓝牙模块 9600；USB-TTL 直连时可改为 115200u。
+ * BRR 按 PCLK2=72MHz 自动算（12.4 定点值 = USARTDIV*16）。 */
+#define UART_BAUD        9600u
 /* BRR = (fck/baud) 的 12.4 定点值（= USARTDIV*16）：115200 -> 625 = 0x271
  * 原来写 (72000000+8*baud)/(16*baud) 会丢掉小数位，只剩 39 = 0x27。 */
 #define UART_BRR         ((uint16_t)((72000000u + (UART_BAUD >> 1)) / UART_BAUD))
+#endif
 
 /* ---------- 丢线 / 路口 ---------- */
 #define LOST_MS          300u      /* 宽限丢线多久开始处理 */
+#define LOST_ARM_MS      1000u     /* 起跑最初 1s 不判丢线、不扫线（车还没压上线，全蓝正常） */
+#define BOOT_BLUE_MS     350u      /* 上电采集八路全蓝基准的时长 */
+#define BOOT_VERBOSE     0          /* 1 = 自动开局也排队打印完整路线表/通道表（文本较多，占启动日志缓冲）；
+                                     * 0 = 只排队关键行。停在菜单时按 l 仍可完整打印 */
 #define JUNC_POP         7         /* 大于等于这么多路同时压线 = 横线/路口 */
+#define JUNC_V           550       /* 算作「路口横线」的硬白门槛（白度）：九宫格的灰色格底到不了这么亮 */
 #define JUNC_HOLD_MS     200u      /* 路口冻结 PID 的时长 */
 #define LEG_EDGE_CM      20.0f     /* 元素首尾 20cm 内丢线不扫线 */
 #define MID_LOST_MS      200u      /* 元素中段丢线多久算真丢 */
@@ -129,32 +292,90 @@ static float g_trim_cm = 0.0f;
 /* ---------- 转弯 ---------- */
 #define TURN_TIMEOUT_MS  15000u
 #define STALL_MS         800u
-#define LEG_SETTLE_MS    50u
-#define STOP_BRAKE_MS    50u
-#define REPORT_MS        1000u
-#define AUTO_START_MS    1000u
+/* 提速 2（保留，九宫格除外）：普通段停机等待减半，可现场回调。
+ * LEG_SETTLE_MS 用在段间（及 GO 之前）；STOP_BRAKE_MS 只给九宫格以外的
+ * run_cm / turn_deg 尾用。九宫格内部（格边、格内转向）已回退为原 GRID_BRAKE_MS=50ms。 */
+#define LEG_SETTLE_MS    20u       /* 原 50ms */
+#define STOP_BRAKE_MS    25u       /* 原 50ms，九宫格以外的普通段 */
+#define GRID_BRAKE_MS    50u       /* 回退：九宫格格边/格内转向沿用改前原值 50ms */
+#define REPORT_MS        1000u     /* 预留（当前无周期串口报告） */
+#define AUTO_START_MS    0u        /* 标定/规划完成即自动起跑（0 = 不额外等待）。
+                                    * 调试时改成 3000u 可恢复倒计时菜单。
+                                    * 启动标定期间收到任意字节会锁存 hold，停在 READY 等 g。 */
+
+/* ---------- MPU6050 陀螺仪：只用于原地转弯的角度闭环 ----------
+ * 接线：PB10=SCL，PB11=SDA，VCC=3.3V，GND，AD0=GND，地址 0x68。
+ * 模块水平安装、器件面朝上时，顺时针(右转)使 GYRO_ZOUT 为负，故 GYRO_RIGHT_SIGN=-1。
+ * 若把模块倒装/翻面：上电按 u 进监视，手顺时针转板子，看 yaw_x10 是否增大；
+ * 若减小，在监视里按 s 翻转符号（只影响本次上电），确认后把 GYRO_RIGHT_SIGN 改成 +1。
+ * 初始化失败、上电标定被晃动、或转弯中读数失败：自动退回原轮式里程转角，不影响跑车。 */
+#define GYRO_EN              1          /* 1=启用 MPU6050 闭环；0=完全按原轮式里程 */
+#define GYRO_MONITOR_BOOT    0u         /* 1=上电初始化并打印横幅后自动进入陀螺监视（x退出到READY）；正常比赛设0 */
+#define GYRO_ADDR7           0x68u      /* AD0=GND -> 0x68；AD0=3.3V -> 0x69 */
+#define GYRO_Z_LSB_PER_DPS   32.8f      /* GYRO_CONFIG=0x10: +-1000dps */
+#define GYRO_YAW_CAL         1.0f       /* 积分比例微调：手动整90度稳定读数为Y时设 900/Y；先确认监视输出不再阻塞 */
+#define GYRO_RIGHT_SIGN      (-1)       /* 传感器 +Z 右手系 -> 车右转为正 */
+#define GYRO_DISCARD_MS      100u       /* 唤醒后丢弃时间：覆盖~30ms启动和滤波建立；零偏采样仍为200ms */
+#define GYRO_CAL_MS          200u       /* 静止采样时长 */
+#define GYRO_CAL_MAX_STD_LSB 20.0f      /* 采样标准差上限(原始LSB)，约 0.61dps */
+#define GYRO_CAL_MAX_SPAN    400        /* 峰峰值上限(原始LSB)，约 12.2dps */
+#define GYRO_FAIL_MS         350u       /* 轮子已动、陀螺持续无进展多久判失效 */
+#define GYRO_SLOW_DEG        35.0f      /* 离目标还有这么多度开始线性减速 */
+#define GYRO_MIN_PWM         300       /* 陀螺转向减速段最低 PWM */
+#define GYRO_STOP_TOL_DEG    5.0f       /* 最终收敛窗：航向残差在 +-5 度内即停止陀螺修正；灰度已居中时仍可由下方接管提前交给循迹/PID */
+#define GYRO_PID_TAKEOVER_E  8          /* 灰度位置误差 |e|<=8：线已在中间附近，允许后续循迹/PID/居中接管 */
+#define GYRO_PID_TAKEOVER_MAX_DEG 15.0f /* 灰度接管上限：粗转残差须在此窗内，防大偏差时被单帧灰度误放行 */
+#define GYRO_CREEP_PWM       420        /* 补转起始 PWM：步长加大，未咬住/远差自适应加力，越过目标则减力 */
+#define GYRO_CREEP_MS        14u        /* 补转起始脉宽(ms)：步长由 320*10ms 提升到 420*14ms */
+#define GYRO_CREEP_COAST_MS  35u        /* 小脉冲后制动观察(ms) */
+#define GYRO_CREEP_MAX       40u        /* 最多补转次数（含反向回拉；比首版24次留更多收敛余量） */
+#define GYRO_CREEP_PWM_STEP  80         /* 一次补转未咬住/远差慢时下一次提高的 PWM */
+#define GYRO_CREEP_PWM_MAX   650        /* 自适应补转 PWM 上限，仍受电机 0..999 限制 */
+#define GYRO_CREEP_PROGRESS_DEG 0.12f   /* 大步长下朝目标变化不足此角度视为未咬合 */
+#define GYRO_CREEP_MS_MIN    2u         /* 修过头时先把该方向脉冲缩短，最短2ms */
+#define GYRO_CREEP_PWM_MIN   180        /* 脉冲已最短仍太强时，该方向PWM的降低下限 */
+#define GYRO_CREEP_PWM_DOWN_STEP 30     /* 时长已到最短仍过头，则该方向PWM下调30 */
+#define GYRO_SETTLE_DPS      3.0f       /* 制动后陀螺角速率连续低于此值视为停稳(约98LSB) */
+#define GYRO_SETTLE_N        3u         /* 连续多少个有效样本低于停稳阈值 */
+#define GYRO_BRAKE_MAX_MS    200u       /* 制动/小脉冲后最多继续积分观察这么久 */
+/* 提前切停预测：短接制动后角速度近似按指数衰减，tau=滑行角/切停时角速度。
+ * 首次未学习的方向用偏保守的默认tau；实测一次制动滑行后逐方向学习更新。
+ * 宁可第一次略早停、由灰度/PID收尾，也不要在目标处高速切停后甩过头。 */
+#define GYRO_LEAD_TAU_MS_DEFAULT 80.0f
+#define GYRO_LEAD_TAU_MIN_MS 20.0f
+#define GYRO_LEAD_TAU_MAX_MS 400.0f
+#define GYRO_LEAD_MIN_RATE_DPS 40.0f   /* 切停时角速度太小时tau测量不可信，保留旧值 */
+#define GYRO_LEAD_MIN_PROGRESS_DEG 1.0f /* 忽略起步最初极小段的速率毛刺 */
+#define GYRO_CREEP_FAR_DEG 8.0f         /* 低速补转残差仍大于此角且每发效果很小时允许逐步加力 */
 
 /* ---------- 找线 ---------- */
 #define SCAN_DEG          30.0f
-#define SCAN_BACK_TURN_DEG 90.0f
+#define SCAN_SWEEP_STEPS  1        /* 转弯后找线：以理论朝向为中心左右交替，每侧最多1x30=30度，禁止先单侧搜到60度 */
 #define SCAN_PWM          300
 #define SCAN_BACK_CM       5.0f
 #define SCAN_BACK_PWM     300
 #define SCAN_MAX_ROUNDS   12
+#define GRID_SCAN_ROUNDS   3       /* 未使用（预留） */
 #define SCAN_ROT_MS       4000u
+/* 转完是否立刻原地找线。1=找（比赛用），0=不找（标定转角用：这样
+   转多少度完全由里程表决定，找线不会偷偷把车再转几十度）。 */
+#define SCAN_AFTER_TURN   1
 
-/* ---------- 三叉（三角形岛，边长 50，夹角 60，入口偏 30） ---------- */
-#define FORK_DEG          30       /* 选左右分支时转的角度（直行 = 不转） */
+/* ---------- 三叉 ---------- */
+#define FORK_DEG          40       /* 未使用（预留；当前三叉转向写在 LEGS[] 的 turn 里） */
 
-/* ---------- 三角形（正三角形岛，边长 50cm） ----------
- * 环岛长度 = LEGS[] 里 LEG_RING1 / LEG_RING2 那两段的 cm（3x50 + 顶点过渡，先给 160 待标定）。
- * 转向全部由进圈/出圈两个元素自己的 turn 字段或现场 turn 决定。 */
 /* ---------- 九宫格（沿用旧 planner） ---------- */
-#define GRID_CELL_CM     40.0f     /* 格边长：v28 强制 40（g_p.cell_cm=40），与 CAD 菱形 120/3 一致 */
+#define GRID_CELL_CM     30.0f     /* 格边长 cm，按现场实测标定 */
 #define GRID_EDGE_FRAC   0.98f     /* 一条格边只走到 98%，留 2% 给转弯 */
+#define GRID_SNAP_NODE   1         /* 1 = 格边看到「节点横线」就停，不靠里程比例；0 = 纯里程 */
+#define GRID_SNAP_POP    4    /* 到节点判据：至少几路硬白同时亮 */
+#define GRID_SNAP_MIN_CM 12.0f     /* 至少先走过这么多 cm 才允许判节点（防起步正踩在节点上） */
+#define GRID_SNAP_EXTRA_CM 5.0f    /* 传感器条在前：看到节点横线后再补走 5cm，让两轮轴压到节点上再转 */
 #define GRID_TURN_DEG    90.0f
-#define GRID_DECEL_CM    8.0f
-#define SWC_N            128u      /* sim_walk 缓存槽（省 RAM） */
+#define GRID_LOST_MS     150u      /* grid edge: 8 ch all off this long -> stop & sweep in place */
+#define GRID_SCAN_DEG    15.0f     /* grid line recovery step angle (deg) */
+#define GRID_SCAN_STEPS  2         /* 九宫格原地找线：左右交替中心向外，每侧最多2x15=30度；原4=60度会扫到相邻格线 */
+#define SWC_N            128u      /* 未使用（预留；sim_walk 用 SWC_N_SLOT） */
 
 /* ==================== 二、1ms 时基 ==================== */
 
@@ -176,6 +397,7 @@ static void delay_ms(uint32_t ms)
 }
 
 /* ==================== 三、串口 ==================== */
+#if UART_DEBUG_EN
 
 static void uart_init(void)
 {
@@ -183,12 +405,76 @@ static void uart_init(void)
     GPIOA->CRH = (GPIOA->CRH & ~(0xFu << 4)) | (0xBu << 4);   /* PA9  复用推挽 */
     GPIOA->CRH = (GPIOA->CRH & ~(0xFu << 8)) | (0x8u << 8);   /* PA10 输入，ODR 定上下拉 */
     GPIOA->BSRR = (1u << 10);                                 /* 上拉 */
-    USART1->BRR = UART_BRR;                                      /* 72MHz / 115200 */
+    USART1->BRR = UART_BRR;                                      /* 72MHz / UART_BAUD */
     USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
+}
+
+/* mute: boot-time planner precompute keeps the UART silent to save time */
+static uint8_t g_mute = 0u;
+
+/* Speed-up 1: RAM log buffer, shared by startup TX and runtime diagnostics.
+ * Before GO: startup text occupies [g_boot_tx_r, g_boot_tx_w) from index 0.
+ * At GO: unsent startup text moves to the TAIL. Runtime text grows from 0;
+ * the free prefix [0, g_boot_tx_r) is reclaimed as TX drains the boot tail.
+ * Once the tail is empty r=6144 and the whole buffer is available again.
+ * TX never busy-waits in the control loop; runlog_dump() replays after stop. */
+#define RUNLOG_SIZE 6144u
+static uint8_t  g_runlog_on   = 0u;
+static char     g_runlog[RUNLOG_SIZE];
+static uint16_t g_runlog_n    = 0u;
+static uint16_t g_runlog_drop = 0u;
+
+/* Startup TX queue reuses the runlog buffer while it is idle. uart_char only
+ * enqueues; cooperative service points pump TXE in the background, so UART
+ * output no longer extends the startup critical path. */
+static uint8_t  g_boot_tx_on   = 0u;
+static uint16_t g_boot_tx_r    = 0u;
+static uint16_t g_boot_tx_w    = 0u;
+static uint16_t g_boot_tx_drop = 0u;
+static uint8_t  g_boot_hold    = 0u;   /* any RX byte during calibration holds auto-go */
+
+static void boot_tx_pump(void)
+{
+    while (g_boot_tx_r < g_boot_tx_w && (USART1->SR & USART_SR_TXE)) {
+        USART1->DR = (uint16_t)(uint8_t)g_runlog[g_boot_tx_r++];
+    }
+}
+
+static void boot_tx_char(char c)
+{
+    if (g_boot_tx_w < RUNLOG_SIZE) {
+        g_runlog[g_boot_tx_w++] = c;
+    } else if (g_boot_tx_drop < 65535u) {
+        g_boot_tx_drop++;
+    }
+}
+
+static void boot_tx_begin(void)
+{
+    boot_tx_pump();
+    g_boot_tx_r = 0u;
+    g_boot_tx_w = 0u;
+    g_boot_tx_drop = 0u;
+    g_boot_tx_on = 1u;
+}
+
+static void boot_tx_flush(void)
+{
+    while (g_boot_tx_r < g_boot_tx_w) boot_tx_pump();
 }
 
 static void uart_char(char c)
 {
+    if (g_mute) return;
+    if (g_runlog_on) {
+        /* In tail mode r is the first still-unsent boot byte: [0,r) is ours.
+           Do not overwrite the tail. At r=RUNLOG_SIZE all 6144 slots are usable. */
+        if (g_runlog_n < g_boot_tx_r) g_runlog[g_runlog_n++] = c;
+        else if (g_runlog_drop < 65535u) g_runlog_drop++;
+        return;
+    }
+    if (g_boot_tx_on) { boot_tx_char(c); return; }
+    boot_tx_flush();                 /* preserve order with any queued boot text */
     while (!(USART1->SR & USART_SR_TXE)) { }
     USART1->DR = (uint16_t)(uint8_t)c;
 }
@@ -209,12 +495,82 @@ static void uart_int(int32_t v)
 
 static void uart_num(const char *tag, int32_t v) { uart_str(tag); uart_int(v); }
 
+static void runlog_begin(void)
+{
+    uint16_t i, pend, base;
+    g_boot_tx_on = 0u;
+    /* Move only the unsent boot suffix [old_r, old_w) to the tail. Destination
+       base=N-pend >= old_r; copy backwards because the ranges can overlap. */
+    pend = (uint16_t)(g_boot_tx_w - g_boot_tx_r);
+    base = (uint16_t)(RUNLOG_SIZE - pend);
+    if (base != g_boot_tx_r) {
+        for (i = pend; i > 0u; i--) g_runlog[base + i - 1u] = g_runlog[g_boot_tx_r + i - 1u];
+    }
+    g_boot_tx_r = base;
+    g_boot_tx_w = RUNLOG_SIZE;
+    g_runlog_n = 0u;
+    g_runlog_drop = 0u;
+    g_runlog_on = 1u;
+    boot_tx_pump();
+}
+
+/* 停车后调用：关捕获，把缓冲逐字节从 USART1 发出去；若曾溢出给出提示。 */
+static void runlog_dump(void)
+{
+    uint16_t i;
+    uint16_t dropped = g_runlog_drop;
+    uint16_t boot_dropped = g_boot_tx_drop;
+    g_runlog_on = 0u;
+    g_boot_tx_on = 0u;
+    /* After the car has stopped it is fine to wait: first finish the startup
+       backlog in the tail, then replay runtime diagnostics from index 0. */
+    while (g_boot_tx_r < g_boot_tx_w) boot_tx_pump();
+    for (i = 0u; i < g_runlog_n; i++) uart_char(g_runlog[i]);
+    if (boot_dropped != 0u) {
+        uart_str("[bootlog overflow: ");
+        uart_int((int32_t)boot_dropped);
+        uart_str(" chars dropped]\r\n");
+    }
+    if (dropped != 0u) {
+        uart_str("[runlog overflow: ");
+        uart_int((int32_t)dropped);
+        uart_str(" chars dropped]\r\n");
+    }
+    g_runlog_n = 0u;
+    g_runlog_drop = 0u;
+    g_boot_tx_w = 0u;
+    g_boot_tx_r = 0u;
+    g_boot_tx_drop = 0u;
+}
+
 static int uart_try_get(void)
 {
+    boot_tx_pump();          /* every RX poll also advances queued startup TX */
     if (USART1->SR & USART_SR_RXNE) return (int)(USART1->DR & 0xFFu);
     if (USART1->SR & USART_SR_ORE) (void)USART1->DR;
     return -1;
 }
+
+#else   /* !UART_DEBUG_EN */
+
+/* 串口驱动整段停用：没有 USART 寄存器访问，也没有发送缓冲与日志占用。
+ * 保留同名空宏，让原调用点在预处理阶段消失，后续把开关改回 1 即可恢复。 */
+static uint8_t g_mute      = 0u;   /* 兼容原调用点；关闭态无串口静音含义 */
+static uint8_t g_boot_hold = 0u;   /* 关闭态恒为 0：不会等待串口按键 */
+
+#define uart_init()           ((void)0)
+#define uart_char(c)          ((void)0)
+#define uart_str(s)           ((void)0)
+#define uart_int(v)           ((void)0)
+#define uart_num(tag, v)      ((void)0)
+#define uart_try_get()        (-1)
+#define boot_tx_pump()        ((void)0)
+#define boot_tx_begin()       ((void)0)
+#define boot_tx_flush()       ((void)0)
+#define runlog_begin()        ((void)0)
+#define runlog_dump()         ((void)0)
+
+#endif  /* UART_DEBUG_EN */
 
 /* ==================== 四、LED ==================== */
 
@@ -235,8 +591,8 @@ static void led_set(int on)
 
 /* 右轮 PWM = PA6 = TIM3_CH1    左轮 PWM = PA7 = TIM3_CH2
  * 左轮方向 AIN1=PB6 AIN2=PB5   右轮方向 BIN1=PB7 BIN2=PB8
- * 这块板的 STBY 硬接 5V，软件断不掉电机：
- * 急停 = PWM 清零 + 四个方向脚全低（电机两端短接 = 刹车）。 */
+ * 这块板的 STBY 硬接 5V，软件断不掉电机；
+ * 停车 = PWM 清零 + IN1/IN2 全高（短接制动）。 */
 
 static void motor_gpio_dir(void)
 {
@@ -275,12 +631,8 @@ static void motor_set(int32_t right, int32_t left)
     if (left  >  999) left  =  999;
     if (left  < -999) left  = -999;
 
-#if RIGHT_INVERT
-    right = -right;
-#endif
-#if LEFT_INVERT
-    left = -left;
-#endif
+    if (g_inv_r) right = -right;
+    if (g_inv_l) left  = -left;
 
     if (left >= 0)  { GPIOB->BSRR = (1u << 6); GPIOB->BRR  = (1u << 5); }
     else            { GPIOB->BRR  = (1u << 6); GPIOB->BSRR = (1u << 5); }
@@ -291,11 +643,14 @@ static void motor_set(int32_t right, int32_t left)
     TIM3->CCR2 = (uint16_t)(left  < 0 ? -left  : left);
 }
 
+/* 主动刹车（短接制动）：TB6612 IN1=IN2=1 把电机两端短路，PWM=0。
+ * 四个方向脚全低是滑行（coast），到位后还会滑几度/几厘米，且随电池、
+ * 地面变化，故统一用短接制动。 */
 static void motor_stop(void)
 {
     TIM3->CCR1 = 0;
     TIM3->CCR2 = 0;
-    GPIOB->BRR = (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
+    GPIOB->BSRR = (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
 }
 
 /* ==================== 六、编码器 + 里程表 ==================== */
@@ -315,6 +670,29 @@ static const int8_t Q[4][4] = {
     { -1,  0,  0,  1 },
     {  0,  1, -1,  0 }
 };
+
+/* TIM2 是 16 位计数器：用 update 中断把 s_t2_ext 按 65536 进位，扩成
+ * 32 位位置 tim2_pos()，采样间隔再长也不会读丢圈数。注意 CNT 必须按
+ * 无符号读——曾按 int16 读，计数越过 0x7FFF 时位置凭空掉 65536 计数
+ * （34.8cm）再被 0xFFFF 进位拉回。之后不要再改写 TIM2->CNT。 */
+static volatile int32_t s_t2_ext  = 0;   /* multiples of 65536 */
+static int32_t          s_t2_last = 0;   /* last 32-bit position read */
+
+static int32_t tim2_pos(void)
+{
+    return s_t2_ext + (int32_t)(uint16_t)TIM2->CNT;
+}
+
+void TIM2_IRQHandler(void)
+{
+    if (TIM2->SR & TIM_SR_UIF) {
+        TIM2->SR = (uint16_t)~TIM_SR_UIF;
+        /* 用 CNT 的值判方向，不看 DIR：轮子反向的瞬间 DIR 已经翻过，
+           会把上溢判成下溢，一次偏移 65536 计数 = 34.8cm。 */
+        if (TIM2->CNT < 0x8000u) s_t2_ext += 65536;   /* 0xFFFF -> 0 */
+        else                     s_t2_ext -= 65536;   /* 0 -> 0xFFFF */
+    }
+}
 
 static void enc_init(void)
 {
@@ -352,6 +730,13 @@ static void enc_init(void)
     TIM2->CNT   = 0;
     TIM2->CR1  |= TIM_CR1_CEN;
 
+    s_t2_ext  = 0;
+    s_t2_last = tim2_pos();
+    TIM2->SR   = 0;
+    TIM2->DIER |= TIM_DIER_UIE;
+    NVIC_SetPriority(TIM2_IRQn, 1u);
+    NVIC_EnableIRQ(TIM2_IRQn);
+
     enc_r_state = (uint8_t)(((GPIOB->IDR & (1u << 0)) ? 0x02u : 0u)
                           | ((GPIOB->IDR & (1u << 1)) ? 0x01u : 0u));
 }
@@ -375,31 +760,36 @@ static void odom_take2(float *lcm, float *rcm)
 {
     NVIC_DisableIRQ(EXTI0_IRQn);
     NVIC_DisableIRQ(EXTI1_IRQn);
+    NVIC_DisableIRQ(TIM2_IRQn);
     {
-        int32_t cl = (int32_t)(int16_t)TIM2->CNT;   /* 每帧清零，16 位回绕安全 */
-        int32_t cr = enc_r;                          /* 32 位累加器，不能截断 */
-        TIM2->CNT = 0;
+        int32_t pos = tim2_pos();
+        int32_t cl  = pos - s_t2_last;
+        int32_t cr  = enc_r;                          /* 32 位累加器，不能截断 */
+        s_t2_last = pos;
         enc_r = 0;
-        *lcm = (float)(cl * ENC_LEFT_SIGN)  / ENC_PER_CM;
-        *rcm = (float)(cr * ENC_RIGHT_SIGN) / ENC_PER_CM;
+        *lcm = (float)(cl * g_esl)  / ENC_PER_CM_L;
+        *rcm = (float)(cr * g_esr) / ENC_PER_CM_R;
     }
+    NVIC_EnableIRQ(TIM2_IRQn);
     NVIC_EnableIRQ(EXTI1_IRQn);
     NVIC_EnableIRQ(EXTI0_IRQn);
 }
 
-/* ---- 里程表（按之前的格式）----
- * odom_take2() 每次取一帧左右轮增量（cm，带符号）并清零，
- * 调用者自己累加本段 done（跟老固件 drive_pid 一样）。
- * g_odo_total 只是另外留的"总里程"打印值。 */
+/* ---- 里程表 ----
+ * odom_take2() 每次取一帧左右轮增量（cm，带符号）并清零，调用者自行
+ * 累加本段 done；g_odo_total 是额外记录的总里程打印值。 */
 static float g_odo_total = 0.0f;
+static uint32_t g_odo_glitch = 0;   /* 编码器帧跳变次数（诊断用） */
 
 /* 丢掉计数（找线/转完之后调用），不计入里程 */
 static void odo_drain(void)
 {
     NVIC_DisableIRQ(EXTI0_IRQn);
     NVIC_DisableIRQ(EXTI1_IRQn);
-    TIM2->CNT = 0;
+    NVIC_DisableIRQ(TIM2_IRQn);
+    s_t2_last = tim2_pos();
     enc_r = 0;
+    NVIC_EnableIRQ(TIM2_IRQn);
     NVIC_EnableIRQ(EXTI1_IRQn);
     NVIC_EnableIRQ(EXTI0_IRQn);
 }
@@ -408,7 +798,9 @@ static void odo_drain(void)
 static void odo_step(float *dl, float *dr)
 {
     odom_take2(dl, dr);
-    g_odo_total += ((*dl) + (*dr)) * 0.5f;
+    if (g_odo_src == 1)      g_odo_total += *dr;
+    else if (g_odo_src == 2) g_odo_total += *dl;
+    else                     g_odo_total += ((*dl) + (*dr)) * 0.5f;
 }
 
 static float odo_total_cm(void) { return g_odo_total; }
@@ -435,6 +827,8 @@ static uint16_t g_max[SENSOR_N];      /* 扫描到的最大值 */
 static uint16_t g_blk[SENSOR_N];      /* 蓝底读数 */
 static uint16_t g_wht[SENSOR_N];      /* 白线读数 */
 static uint8_t  g_ok_mask = 0xFFu;    /* 哪些通道能用 */
+static uint16_t g_line_v   = LINE_V;  /* 「这一路压线」的门槛，上电按全蓝基准自标定 */
+static int16_t  g_n_hard   = 0;       /* 本帧「硬白」路数（白度 >= JUNC_V），只用来判路口 */
 static uint8_t  g_cal_ok  = 0;
 static uint16_t g_thr[SENSOR_N];
 
@@ -466,6 +860,486 @@ static void busy_us(uint32_t n)
         while ((uint32_t)(DWT_CYCCNT_REG - t0) < need) { }
     }
 }
+
+/* ================= 六点五、MPU6050 陀螺仪（PB10/PB11 软件 I2C） =================
+ * 只做原地转弯的偏航角反馈：读 GYRO_ZOUT_H/L，静止标定零偏，DWT 周期计数积分。
+ * 不读加速度、不用 DMP；直行里程仍全部来自编码器。
+ * 硬件 I2C2 的 PB10/PB11 默认就是这两个脚，这里用开漏软件时序，便于现场恢复，
+ * 不新增中断，也不改扫描找线的轮式逻辑。 */
+
+#define GYRO_SCL_BIT   10u
+#define GYRO_SDA_BIT   11u
+#define GYRO_SCL_MASK  (1u << GYRO_SCL_BIT)
+#define GYRO_SDA_MASK  (1u << GYRO_SDA_BIT)
+
+static uint8_t g_gyro_online = 0u;      /* WHO/寄存器初始化成功 */
+static uint8_t g_gyro_ok = 0u;          /* online + 标定合格，允许闭环绕过轮式 */
+static uint8_t g_gyro_who = 0u;
+static uint8_t g_gyro_last_ok = 0u;
+static int8_t  g_gyro_sign = GYRO_RIGHT_SIGN;
+static int32_t g_gyro_bias_lsb = 0;
+static int32_t g_gyro_last_raw = 0;
+static float   g_gyro_last_rate_dps = 0.0f;
+static float   g_gyro_yaw_deg = 0.0f;   /* 右转为正，gyro_begin() 后积分 */
+static float   g_gyro_cal_std = 0.0f;
+static uint32_t g_gyro_prev_cyc = 0u;
+static uint32_t g_gyro_read_errs = 0u;
+static uint32_t g_gyro_creep_tries = 0u;
+static int32_t  g_gyro_creep_pwm_used = 0;
+static int32_t  g_gyro_cut_x10 = 0;      /* 主闭环判定到位时的实测角×10（带方向） */
+static int32_t  g_gyro_brake_x10 = 0;    /* 首次制动停稳后的实测角×10（尚未微调） */
+static int16_t  g_gyro_gray_e = 999;     /* 陀螺终端判定时的灰度位置误差；999=没有可用线 */
+static uint8_t  g_gyro_takeover = 0u;    /* 1=粗转公差内交灰度/PID 2=灰度居中接管 0=未接管（失败） */
+static float    g_gyro_lead_tau_ms[2] = { GYRO_LEAD_TAU_MS_DEFAULT, GYRO_LEAD_TAU_MS_DEFAULT }; /* [0]右转 [1]左转，按实测学习 */
+static float    g_gyro_cut_angle_deg = 0.0f;
+static float    g_gyro_cut_rate_dps = 0.0f; /* 切停时朝目标的角速度，正值deg/s */
+static int32_t  g_gyro_cut_rate_x10 = 0;
+static int32_t  g_gyro_lead_x10 = 0;      /* 切停时按所记tau预测还会滑多少度×10 */
+static int32_t  g_gyro_coast_x10 = 0;     /* cut->首次制动停稳实际滑行角×10 */
+static uint8_t  g_gyro_bus_err = 0u;    /* SCL 释放超时：本次事务无效 */
+
+static void gyro_i2c_delay(void) { busy_us(2u); }
+static void gyro_scl_low(void)  { GPIOB->BRR = GYRO_SCL_MASK; gyro_i2c_delay(); }
+static void gyro_sda_low(void)  { GPIOB->BRR = GYRO_SDA_MASK; gyro_i2c_delay(); }
+static void gyro_sda_high(void) { GPIOB->BSRR = GYRO_SDA_MASK; gyro_i2c_delay(); }
+static void gyro_scl_high(void)
+{
+    uint32_t guard = 0u;
+    GPIOB->BSRR = GYRO_SCL_MASK;
+    while (!(GPIOB->IDR & GYRO_SCL_MASK) && guard++ < 3000u) { }   /* 等从机放钟 */
+    if (!(GPIOB->IDR & GYRO_SCL_MASK)) g_gyro_bus_err = 1u;
+    gyro_i2c_delay();
+}
+
+static uint8_t gyro_bus_idle(void)
+{
+    uint32_t both = GYRO_SCL_MASK | GYRO_SDA_MASK;
+    return ((GPIOB->IDR & both) == both) ? 1u : 0u;
+}
+
+static void gyro_i2c_init(void)
+{
+    uint8_t i;
+    RCC->APB2ENR |= RCC_APB2ENR_IOPBEN;
+    GPIOB->BSRR = GYRO_SCL_MASK | GYRO_SDA_MASK;   /* 开漏输出先写 1 = 释放 */
+    GPIOB->CRH = (GPIOB->CRH & ~((0xFu << 8) | (0xFu << 12)))
+               | (0x7u << 8) | (0x7u << 12);        /* PB10/PB11: 50MHz 开漏输出 */
+    gyro_i2c_delay();
+    gyro_sda_high();
+    gyro_scl_high();
+    /* 若上次复位时从机还拉着 SDA，补 9 个 SCL，让它把字节吐完 */
+    for (i = 0u; i < 9u && !(GPIOB->IDR & GYRO_SDA_MASK); i++) {
+        gyro_scl_low();
+        gyro_scl_high();
+    }
+    gyro_sda_low();
+    gyro_scl_high();
+    gyro_sda_high();
+}
+
+static void gyro_i2c_start(void)
+{
+    gyro_sda_high();
+    gyro_scl_high();
+    gyro_sda_low();
+    gyro_scl_low();
+}
+
+static void gyro_i2c_stop(void)
+{
+    gyro_sda_low();
+    gyro_scl_high();
+    gyro_sda_high();
+}
+
+static uint8_t gyro_i2c_write_byte(uint8_t b)
+{
+    uint8_t i, ack;
+    for (i = 0u; i < 8u; i++) {
+        if (b & 0x80u) gyro_sda_high(); else gyro_sda_low();
+        b <<= 1;
+        gyro_scl_high();
+        gyro_scl_low();
+    }
+    gyro_sda_high();        /* 主机释放 SDA，从机拉低 = ACK */
+    gyro_scl_high();
+    ack = (uint8_t)((GPIOB->IDR & GYRO_SDA_MASK) == 0u);
+    gyro_scl_low();
+    return ack;
+}
+
+static uint8_t gyro_i2c_read_byte(uint8_t send_ack)
+{
+    uint8_t i, v = 0u;
+    gyro_sda_high();        /* 释放 SDA 给从机发数据 */
+    for (i = 0u; i < 8u; i++) {
+        v <<= 1;
+        gyro_scl_high();
+        if (GPIOB->IDR & GYRO_SDA_MASK) v |= 1u;
+        gyro_scl_low();
+    }
+    if (send_ack) gyro_sda_low(); else gyro_sda_high();
+    gyro_scl_high();
+    gyro_scl_low();
+    gyro_sda_high();
+    return v;
+}
+
+static uint8_t gyro_write_reg(uint8_t reg, uint8_t val)
+{
+    uint8_t ok = 0u;
+    g_gyro_bus_err = 0u;
+    gyro_i2c_start();
+    if (gyro_i2c_write_byte((uint8_t)((GYRO_ADDR7 << 1) | 0u))
+        && gyro_i2c_write_byte(reg)
+        && gyro_i2c_write_byte(val)) ok = 1u;
+    gyro_i2c_stop();
+    gyro_i2c_delay();
+    /* 时钟释放超时或 SDA 被拉死：即使表面 ACK 也判本次写失败。 */
+    if (g_gyro_bus_err || !gyro_bus_idle()) ok = 0u;
+    return ok;
+}
+
+static uint8_t gyro_read_regs(uint8_t reg, uint8_t *buf, uint8_t n)
+{
+    uint8_t i;
+    g_gyro_bus_err = 0u;
+    gyro_i2c_start();
+    if (!gyro_i2c_write_byte((uint8_t)((GYRO_ADDR7 << 1) | 0u))
+        || !gyro_i2c_write_byte(reg)) {
+        gyro_i2c_stop();
+        return 0u;
+    }
+    gyro_i2c_start();       /* repeated START */
+    if (!gyro_i2c_write_byte((uint8_t)((GYRO_ADDR7 << 1) | 1u))) {
+        gyro_i2c_stop();
+        return 0u;
+    }
+    for (i = 0u; i < n; i++) buf[i] = gyro_i2c_read_byte((uint8_t)(i + 1u < n));
+    gyro_i2c_stop();
+    gyro_i2c_delay();
+    /* 卡死/短地时读到全 0 会伪装成有效样本；事务结束必须确认总线真正释放。 */
+    if (g_gyro_bus_err || !gyro_bus_idle()) return 0u;
+    return 1u;
+}
+
+static uint8_t gyro_read_raw(int16_t *raw_z)
+{
+    uint8_t b[2];
+    if (!gyro_read_regs(0x47u, b, 2u)) return 0u;   /* GYRO_ZOUT_H=0x47, GYRO_ZOUT_L=0x48 */
+    *raw_z = (int16_t)(((uint16_t)b[0] << 8) | (uint16_t)b[1]);
+    return 1u;
+}
+
+/* Cooperative power-on services: ADC blue baseline, nonblocking TX, early RX hold. */
+static void boot_blue_start(void);
+static void boot_blue_poll(void);
+static void boot_blue_finish(void);
+static void boot_service_wait(uint32_t ms);
+static void boot_poll(void);
+
+static uint8_t gyro_calibrate(void)
+{
+    int64_t sum = 0, sumsq = 0;
+    int32_t n = 0, bias;
+    int16_t raw = 0, zmin = 32767, zmax = -32768;
+    float mean, var, std;
+    uint32_t t0;
+    uint8_t ok;
+
+    if (!g_gyro_online) return 0u;
+    uart_str("[gyro] calibrating bias_z (keep car STILL) ...");
+    t0 = millis();
+    while ((uint32_t)(millis() - t0) < GYRO_DISCARD_MS) {
+        (void)gyro_read_raw(&raw);
+        boot_poll();                /* TX + blue baseline + early-key latch */
+        delay_ms(2);
+    }
+    t0 = millis();
+    while ((uint32_t)(millis() - t0) < GYRO_CAL_MS) {
+        if (gyro_read_raw(&raw)) {
+            sum += (int64_t)raw;
+            sumsq += (int64_t)raw * (int64_t)raw;
+            n++;
+            if (raw < zmin) zmin = raw;
+            if (raw > zmax) zmax = raw;
+        }
+        boot_poll();                /* keep sampling gray and listening while settling */
+        delay_ms(2);
+    }
+    uart_str("\n");
+    if (n < 50) {
+        g_gyro_ok = 0u;
+        uart_str("[gyro] calibrate FAIL: too few samples; wheel-odometer fallback\n");
+        return 0u;
+    }
+    mean = (float)sum / (float)n;
+    var = (float)sumsq / (float)n - mean * mean;
+    if (var < 0.0f) var = 0.0f;
+    std = sqrtf(var);
+    bias = (int32_t)(mean >= 0.0f ? mean + 0.5f : mean - 0.5f);
+    g_gyro_bias_lsb = bias;
+    g_gyro_cal_std = std;
+    uart_str("[gyro] bias_z="); uart_int(bias);
+    uart_str(" LSB, std_x100="); uart_int((int32_t)(std * 100.0f));
+    uart_str(", span="); uart_int((int32_t)zmax - (int32_t)zmin);
+    uart_str(", n="); uart_int(n);
+    uart_str("\n");
+    ok = (uint8_t)(std <= GYRO_CAL_MAX_STD_LSB && ((int32_t)zmax - (int32_t)zmin) <= GYRO_CAL_MAX_SPAN);
+    if (ok) {
+        g_gyro_ok = 1u;
+        uart_str("[gyro] calibrate OK: closed-loop turns ON (sign=");
+        uart_int((int32_t)g_gyro_sign);
+        uart_str(")\n");
+    } else {
+        g_gyro_ok = 0u;
+        uart_str("[gyro] calibrate REJECT: moved/noisy; wheel-odometer fallback. Press u then c while STILL\n");
+    }
+    return ok;
+}
+
+static void gyro_init(void)
+{
+    uint8_t i, who = 0u, ok = 1u;
+    uint8_t cfg0[4];
+
+    g_gyro_online = 0u;
+    g_gyro_ok = 0u;
+    g_gyro_who = 0u;
+    g_gyro_cal_std = 0.0f;
+    if (!GYRO_EN) {
+        uart_str("[gyro] disabled by GYRO_EN=0 (wheel odometer only)\n");
+        return;
+    }
+    if (!g_cyc_ok) {
+        uart_str("[gyro] init FAIL: DWT cycle counter unavailable; wheel fallback\n");
+        return;
+    }
+    uart_str("\n[gyro] MPU6050 soft-I2C PB10=SCL PB11=SDA addr=");
+    uart_int((int32_t)GYRO_ADDR7);
+    uart_str("\n");
+    gyro_i2c_init();
+    gyro_i2c_delay();
+    if (!gyro_bus_idle()) {
+        uart_str("[gyro] I2C lines still low after bus recovery: check wiring/short; wheel fallback\n");
+        return;
+    }
+    g_gyro_bus_err = 0u;
+    for (i = 0u; i < 3u; i++) {
+        if (gyro_read_regs(0x75u, &who, 1u)) break;
+        delay_ms(15);
+    }
+    if (i >= 3u) {
+        uart_str("[gyro] WHO_AM_I read FAIL: check PB10/PB11, 3V3, GND, AD0=GND, pullups; wheel fallback\n");
+        return;
+    }
+    g_gyro_who = who;
+    uart_num("[gyro] WHO_AM_I=", (int32_t)who);
+    uart_str(" (expect 104 / 0x68)\n");
+    if (!(who == 0x68u || who == 0x70u || who == 0x71u || who == 0x72u || who == 0x98u)) {
+        uart_str("[gyro] unknown WHO_AM_I, not an MPU6050-compatible gyro; wheel fallback\n");
+        return;
+    }
+    /* Fast boot: no DEVICE_RESET (saves 100ms). Every register used below is
+       written explicitly; MCU reset does not require resetting the sensor. */
+    ok &= gyro_write_reg(0x6Bu, 0x01u); boot_service_wait(25);    /* wake, gyro X PLL */
+    ok &= gyro_write_reg(0x6Cu, 0x00u);                 /* enable all axes */
+    ok &= gyro_write_reg(0x1Au, 0x03u);                 /* DLPF ~42Hz */
+    ok &= gyro_write_reg(0x19u, 0x04u);                 /* sample 1k/(1+4)=200Hz */
+    ok &= gyro_write_reg(0x1Bu, 0x10u);                 /* +-1000dps, 32.8 LSB/dps */
+    if (!ok || !gyro_read_regs(0x1Bu, cfg0, 4u)) {
+        uart_str("[gyro] register setup FAIL (I2C ack); wheel fallback\n");
+        return;
+    }
+    if ((cfg0[0] & 0x18u) != 0x10u) {
+        uart_str("[gyro] GYRO_CONFIG readback mismatch; wheel fallback\n");
+        return;
+    }
+    g_gyro_online = 1u;
+    g_gyro_bias_lsb = 0;
+    g_gyro_last_rate_dps = 0.0f;
+    g_gyro_yaw_deg = 0.0f;
+    uart_str("[gyro] init OK: +-1000dps, DLPF 42Hz, sample 200Hz\n");
+    (void)gyro_calibrate();
+}
+
+static void gyro_begin(void)
+{
+    g_gyro_yaw_deg = 0.0f;
+    g_gyro_last_rate_dps = 0.0f;
+    g_gyro_last_raw = 0;
+    g_gyro_last_ok = 0u;
+    g_gyro_prev_cyc = DWT_CYCCNT_REG;
+}
+
+static void gyro_resync(void)
+{
+    g_gyro_prev_cyc = DWT_CYCCNT_REG;
+}
+
+/* 返回自上次调用以来积分出的角度增量：右转为正、左转为负。 */
+static float gyro_update_deg(void)
+{
+    uint32_t now = DWT_CYCCNT_REG;
+    uint32_t dc = now - g_gyro_prev_cyc;
+    int16_t raw;
+    float rate, dth;
+    if (dc > 7200000u) dc = 0u;       /* >100ms 的空档（串口/暂停）不积分 */
+    if (!gyro_read_raw(&raw)) {
+        g_gyro_read_errs++;
+        g_gyro_last_ok = 0u;
+        return 0.0f;
+    }
+    g_gyro_prev_cyc = now;          /* only advance on a valid sample: failed intervals are recovered on the next success */
+    g_gyro_last_ok = 1u;
+    g_gyro_last_raw = (int32_t)raw;
+    rate = ((float)raw - (float)g_gyro_bias_lsb) / GYRO_Z_LSB_PER_DPS;
+    g_gyro_last_rate_dps = rate;
+    dth = rate * ((float)dc / 72000000.0f) * (float)g_gyro_sign * GYRO_YAW_CAL;
+    g_gyro_yaw_deg += dth;
+    return dth;
+}
+
+#if UART_DEBUG_EN
+static void gyro_turn_log(float cmd_deg, float actual_deg, float wheel_cm, float target_deg)
+{
+    uart_str("  [turn gyro] cmd_x10="); uart_int((int32_t)(cmd_deg * 10.0f));
+    uart_str(" actual_x10="); uart_int((int32_t)(actual_deg * 10.0f));
+    uart_str(" target_x10="); uart_int((int32_t)((cmd_deg > 0.0f ? target_deg : -target_deg) * 10.0f));
+    uart_str(" err_x10="); uart_int((int32_t)((actual_deg - cmd_deg) * 10.0f));
+    uart_str(" wheel_mm="); uart_int((int32_t)(wheel_cm * 10.0f));
+    uart_str(" tries="); uart_int((int32_t)g_gyro_creep_tries);
+    uart_str(" creep_pwm="); uart_int((int32_t)g_gyro_creep_pwm_used);
+    uart_str(" rerr="); uart_int((int32_t)g_gyro_read_errs);
+    uart_str(" cut_x10="); uart_int(g_gyro_cut_x10);
+    uart_str(" brake_x10="); uart_int(g_gyro_brake_x10);
+    uart_str(" lead_x10="); uart_int(g_gyro_lead_x10);
+    uart_str(" coast_x10="); uart_int(g_gyro_coast_x10);
+    uart_str(" wcut_dps_x10="); uart_int(g_gyro_cut_rate_x10);
+    uart_str(" tau_ms_x10="); uart_int((int32_t)(g_gyro_lead_tau_ms[(cmd_deg > 0.0f) ? 0 : 1] * 10.0f));
+    uart_str(" gray_e="); uart_int((int32_t)g_gyro_gray_e);
+    uart_str(" take="); uart_int((int32_t)g_gyro_takeover);
+    uart_str("\n");
+}
+#else
+#define gyro_turn_log(cmd_deg, actual_deg, wheel_cm, target_deg) ((void)0)
+#endif
+
+#if UART_DEBUG_EN
+/* 监视模式专用：9600 波特发送改为 RAM 环形缓冲 + 主循环非阻塞泵送。
+ * 这样打印遥测时仍持续采样积分，手动转 90 度不会再因为串口阻塞丢掉一段角度。 */
+#define MON_TX_SIZE 512u
+#define MON_TX_MASK (MON_TX_SIZE - 1u)
+static char g_mon_tx[MON_TX_SIZE];
+static uint16_t g_mon_tx_r = 0u;
+static uint16_t g_mon_tx_w = 0u;
+static uint16_t g_mon_tx_drop = 0u;
+
+static void mon_tx_pump(void)
+{
+    while (g_mon_tx_r != g_mon_tx_w && (USART1->SR & USART_SR_TXE)) {
+        USART1->DR = (uint16_t)(uint8_t)g_mon_tx[g_mon_tx_r];
+        g_mon_tx_r = (uint16_t)((g_mon_tx_r + 1u) & MON_TX_MASK);
+    }
+}
+
+static void mon_tx_char(char c)
+{
+    uint16_t next = (uint16_t)((g_mon_tx_w + 1u) & MON_TX_MASK);
+    if (next == g_mon_tx_r) {
+        if (g_mon_tx_drop < 65535u) g_mon_tx_drop++;
+        return;
+    }
+    g_mon_tx[g_mon_tx_w] = c;
+    g_mon_tx_w = next;
+}
+
+static void mon_tx_str(const char *s) { while (*s) mon_tx_char(*s++); }
+
+static void mon_tx_int(int32_t v)
+{
+    char buf[12];
+    int8_t i = 0;
+    uint32_t u;
+    if (v < 0) { mon_tx_char('-'); u = (uint32_t)(-(int64_t)v); }
+    else       { u = (uint32_t)v; }
+    if (u == 0) { mon_tx_char('0'); return; }
+    while (u > 0 && i < 11) { buf[i++] = (char)('0' + u % 10u); u /= 10u; }
+    while (i > 0) mon_tx_char(buf[--i]);
+}
+
+static void mon_tx_num(const char *tag, int32_t v) { mon_tx_str(tag); mon_tx_int(v); }
+
+/* 退出监视前把缓冲发完，再交回阻塞式 uart_str，避免两套发送交错。 */
+static void mon_tx_drain(void)
+{
+    uint32_t t0 = millis();
+    while (g_mon_tx_r != g_mon_tx_w && (uint32_t)(millis() - t0) < 500u) mon_tx_pump();
+}
+
+/* u 键/上电自动：实时陀螺仪监视，不驱动电机。遥测异步发送，采样积分连续。 */
+static void gyro_monitor(void)
+{
+    uint32_t t_print;
+    motor_stop();
+    if (!GYRO_EN) {
+        uart_str("gyro monitor: disabled by GYRO_EN=0\n");
+        return;
+    }
+    if (!g_gyro_online) gyro_init();
+    if (!g_gyro_online) {
+        uart_str("gyro monitor: offline (check wiring, then retry u)\n");
+        return;
+    }
+    g_mon_tx_r = 0u; g_mon_tx_w = 0u; g_mon_tx_drop = 0u;
+    gyro_begin();
+    mon_tx_str("\n=== GYRO MONITOR (motor stopped) ===\n");
+    mon_tx_str(" Hold board flat, rotate CLOCKWISE (= right turn, top view): yaw_x10 should INCREASE.\n");
+    mon_tx_str(" Keys inside monitor: z=zero yaw  c=recal bias (hold STILL)  s=flip sign  x=exit\n");
+    mon_tx_str(" Telemetry is buffered: UART printing no longer pauses gyro integration.\n");
+    t_print = millis();
+    while (1) {
+        int c = uart_try_get();
+        if (c >= 0) {
+            if (c == 'x' || c == 'X') break;
+            else if (c == 'z' || c == 'Z') {
+                gyro_begin();
+                mon_tx_str("  yaw -> 0\n");
+            } else if (c == 's' || c == 'S') {
+                g_gyro_sign = (int8_t)(-g_gyro_sign);
+                gyro_begin();
+                mon_tx_num("  sign -> ", (int32_t)g_gyro_sign);
+                mon_tx_str(" (RAM only; set GYRO_RIGHT_SIGN for permanent)\n");
+            } else if (c == 'c' || c == 'C') {
+                mon_tx_drain();          /* 标定内部用阻塞打印，先把待发遥测排空 */
+                gyro_begin();
+                (void)gyro_calibrate();
+                gyro_begin();
+                t_print = millis();
+            }
+        }
+        (void)gyro_update_deg();
+        if ((uint32_t)(millis() - t_print) >= 500u) {
+            mon_tx_str("gyro raw="); mon_tx_int(g_gyro_last_raw);
+            mon_tx_str(" rate_x100="); mon_tx_int((int32_t)(g_gyro_last_rate_dps * 100.0f));
+            mon_tx_str(" yaw_x10="); mon_tx_int((int32_t)(g_gyro_yaw_deg * 10.0f));
+            mon_tx_str(" bias="); mon_tx_int(g_gyro_bias_lsb);
+            mon_tx_str(" sign="); mon_tx_int((int32_t)g_gyro_sign);
+            mon_tx_str(" ok="); mon_tx_int(g_gyro_ok);
+            mon_tx_str(" err="); mon_tx_int((int32_t)g_gyro_read_errs);
+            mon_tx_str(" drop="); mon_tx_int((int32_t)g_mon_tx_drop);
+            mon_tx_str("\n");
+            t_print = millis();
+        }
+        mon_tx_pump();
+        delay_ms(2);
+    }
+    motor_stop();
+    mon_tx_drain();
+}
+#else   /* !UART_DEBUG_EN */
+#define gyro_monitor()        ((void)0)
+#endif  /* UART_DEBUG_EN */
 
 static void adc_init(void)
 {
@@ -571,6 +1445,7 @@ static int16_t sense_err(int16_t *vsum_out, int16_t *n_on_out)
     uint8_t on[SENSOR_N];
     int32_t vv[SENSOR_N];
     int32_t best_a = -1, best_b = -1, best_c = 35, best_d = 0x7FFFFFFF;
+    int32_t nh = 0;
 
     adc_scan();
 
@@ -578,10 +1453,12 @@ static int16_t sense_err(int16_t *vsum_out, int16_t *n_on_out)
         int32_t v = 0;
         if (g_ok_mask & (uint8_t)(1u << i)) v = whiteness((uint8_t)i);
         vv[i] = v;
-        on[i] = (v >= LINE_V) ? 1u : 0u;
+        on[i] = (v >= (int32_t)g_line_v) ? 1u : 0u;
         if (on[i]) n++;
+        if (v >= JUNC_V) nh++;      /* 硬白路数，只用来判路口横线 */
         vsum += v;
     }
+    g_n_hard = (int16_t)nh;
     if (vsum_out) *vsum_out = (int16_t)(vsum / 1000);
     if (n_on_out) *n_on_out = (int16_t)n;
 
@@ -700,11 +1577,13 @@ static void cal_do(void)
     g_cal_ok = 1;
     uart_str("white is "); uart_str(white_is_max ? "MAX" : "MIN");
     uart_str(", ok_mask=0x");
+#if UART_DEBUG_EN
     {
         static const char hx[] = "0123456789ABCDEF";
         uart_char(hx[(g_ok_mask >> 4) & 0xF]);
         uart_char(hx[g_ok_mask & 0xF]);
     }
+#endif
     uart_str("\r\n=== CALIBRATE DONE ===\r\n");
 }
 
@@ -717,6 +1596,115 @@ static void cal_default(void)
     }
     g_ok_mask = 0xFFu;
     g_cal_ok = 0;
+}
+
+/* ================= 上电「八路全蓝」基准标定 =================
+ * 车摆在地上（八路全蓝 = 没有线）时上电，用最初 BOOT_BLUE_MS 的采样：
+ *   1) 每路蓝底基准 g_blk[i] = 均值（抹掉各路亮度差、电源差）；
+ *   2) 丢线门槛 g_line_v = max(LINE_V, 4x 噪声对应的白度)，上限 700；
+ *   3) 反差不够（span < CAL_MIN_SPAN）的通道屏蔽。
+ */
+static uint8_t  g_bb_on = 0u, g_bb_done = 0u;
+static uint32_t g_bb_t0 = 0u, g_bb_n = 0u;
+static uint32_t g_bb_sum[SENSOR_N];
+static uint16_t g_bb_mn[SENSOR_N], g_bb_mx[SENSOR_N];
+static uint8_t  g_bb_masked = 0u;
+
+static void boot_blue_start(void)
+{
+    uint8_t i;
+    for (i = 0; i < SENSOR_N; i++) {
+        g_bb_sum[i] = 0u;
+        g_bb_mn[i] = 4095u;
+        g_bb_mx[i] = 0u;
+    }
+    g_bb_n = 0u;
+    g_bb_masked = 0u;
+    g_bb_on = 1u;
+    g_bb_done = 0u;
+    g_bb_t0 = millis();
+}
+
+/* Finalize once the full BOOT_BLUE_MS sampling interval has elapsed. */
+static void boot_blue_compute(void)
+{
+    uint8_t i;
+    uint32_t n = g_bb_n;
+    int32_t span, nz, need_v, lv = (int32_t)LINE_V;
+
+    if (!g_bb_on || g_bb_done) return;
+    g_bb_on = 0u;
+    g_bb_done = 1u;
+    led_set(0);
+    if (n == 0u) n = 1u;
+    for (i = 0; i < SENSOR_N; i++) {
+        uint32_t mean = g_bb_sum[i] / n;
+        g_blk[i] = (uint16_t)mean;
+        g_thr[i] = (uint16_t)(((uint32_t)g_blk[i] + g_wht[i]) / 2u);
+        span = (int32_t)g_wht[i] - (int32_t)g_blk[i];
+        if (span < 0) span = -span;
+        nz = (int32_t)g_bb_mx[i] - (int32_t)g_bb_mn[i];
+        if ((uint32_t)span < CAL_MIN_SPAN) {
+            g_ok_mask = (uint8_t)(g_ok_mask & (uint8_t)~(1u << i));
+            g_bb_masked = (uint8_t)(g_bb_masked | (1u << i));
+            continue;
+        }
+        need_v = (nz * 4 * 1000) / span;
+        if (need_v < (int32_t)LINE_V) need_v = (int32_t)LINE_V;
+        if (need_v > lv) lv = need_v;
+    }
+    if (lv > 700) lv = 700;
+    g_line_v = (uint16_t)lv;
+    if (g_bb_masked) {
+        uart_str("!! MASKED ch");
+        for (i = 0; i < SENSOR_N; i++) if (g_bb_masked & (1u << i)) { uart_char(' '); uart_int(i); }
+        uart_str(" (blue looks like a line) n="); uart_int((int32_t)n);
+        uart_str("\r\n");
+    }
+    if (g_ok_mask == 0u) uart_str("!! all channels masked, check wiring / power\r\n");
+}
+
+/* One short ADC scan while the window is open; finalize at the deadline. */
+static void boot_blue_poll(void)
+{
+    uint8_t i;
+    if (!g_bb_on || g_bb_done) return;
+    if ((uint32_t)(millis() - g_bb_t0) < BOOT_BLUE_MS) {
+        adc_scan();
+        for (i = 0; i < SENSOR_N; i++) {
+            g_bb_sum[i] += g_adc[i];
+            if (g_adc[i] < g_bb_mn[i]) g_bb_mn[i] = g_adc[i];
+            if (g_adc[i] > g_bb_mx[i]) g_bb_mx[i] = g_adc[i];
+        }
+        g_bb_n++;
+        return;
+    }
+    boot_blue_compute();
+}
+
+/* Nonblocking startup service: queue TX, sample blue baseline, latch any RX
+ * byte as a request to hold in READY instead of auto-starting. */
+static void boot_poll(void)
+{
+    boot_tx_pump();
+    boot_blue_poll();
+    while (uart_try_get() >= 0) g_boot_hold = 1u;
+}
+
+/* If gyro init returns early, finish the remaining gray sampling time here. */
+static void boot_blue_finish(void)
+{
+    while (g_bb_on && !g_bb_done) boot_poll();
+    g_bb_on = 0u;
+    g_bb_done = 1u;
+    led_set(0);
+}
+
+/* Cooperative wait for startup only: services ADC sampling, RX and UART TX. */
+static void boot_service_wait(uint32_t ms)
+{
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < ms) boot_poll();
 }
 
 /* 观察模式：不跑车，只看八路 ADC 与白度，方便调高度 / 看对比度 */
@@ -736,6 +1724,7 @@ static void sensor_watch(void)
         if (c == 'k' || c == 'K') { cal_do(); continue; }
 
         e = sense_err(&vs, &non);
+        (void)e;                 /* e only feeds the watch printout; keep it consumed with UART off */
 
         uart_str("adc:");
         for (i = 0; i < SENSOR_N; i++) { uart_char(' '); uart_int(g_adc[i]); }
@@ -808,40 +1797,74 @@ static int32_t speed_for(float remain, int32_t full)
     return sp;
 }
 
+/* 九宫格格边专用末端缓行（只在纯格边 pure/elem_no<0 使用）。
+ * 旧版基础速度约520时，格边最后10cm从约520线性降到300；提速到760后，
+ * 同样的10cm末段仍偏快，容易冲过节点。这里把减速坡提前并拉长到
+ * GRID_TAIL_DECEL_CM=21cm：从SPEED_BASE=760连续降到SPEED_MIN=300，
+ * 最后10cm约为520->300，与旧版格边末端的减速手感一致。
+ * 普通路段仍走 DECEL_CM，转向和格内补走逻辑均不使用本函数。 */
+static int32_t grid_edge_speed_for(float remain)
+{
+    int32_t sp = SPEED_BASE;
+    if (remain < GRID_TAIL_DECEL_CM) {
+        sp = SPEED_MIN + (int32_t)((float)(SPEED_BASE - SPEED_MIN) * remain / GRID_TAIL_DECEL_CM);
+        if (sp < SPEED_MIN) sp = SPEED_MIN;
+    }
+    return sp;
+}
+
 /* ==================== 九、镜像接口 ==================== */
 
 /* 镜像接口：唯一开关 g_mirror（运行时按 m 切换）。
- * 语义：g_mirror=1 表示整条赛道按镜像铺设——路线表、九宫格入口/出口/
- * 目标格、45 度进出角全部仍按“正手”坐标系填写，不需要改任何数字；
- * 代码只在唯一出口 turn_exec() 里把每个转向角取反（左右翻转），
- * 环岛绕向、三叉分支、九宫格每步转向因此自动一起翻转。
- * 因此 planner 永远在正手坐标系里算，不做节点/格子坐标镜像。 */
+ * g_mirror=0 -> 普通赛道，使用 LEGS_NORMAL[]（普通实测里程）。
+ * g_mirror=1 -> 镜像赛道，使用 LEGS_MIRROR[]（与拆分前的表相同）。
+ * 转向：两表都按原转向编号填写，turn_exec() 按 g_mirror 把每个转角取反；
+ * 九宫格入口/出口/目标格及 45 度进出角仍按正手坐标系填写，planner 不做坐标镜像。 */
 static uint8_t g_mirror = MIRROR_DEFAULT;
+
+static const Leg *active_legs(void) { return g_mirror ? LEGS_MIRROR : LEGS_NORMAL; }
 
 static float mir_deg(float d) { return g_mirror ? -d : d; }
 
-/* 九宫格节点 / 格号的镜像映射：列号 c -> 3-c（节点 0..15，格 1..9）。
- * 只是把输入参数换到镜像坐标，planner 本身和转向符号都不用动。 */
 /* ==================== 十、转弯（纯里程表） ==================== */
 
 static int8_t  g_turn_cut  = 0;   /* 1 = 这次转弯被超时截断，九宫格位姿不可信 */
 static uint8_t g_grid_fail = 0;   /* 1 = 九宫格出错，整段放弃 */
+static uint8_t g_grid_busy = 0u;  /* 1 = 正在执行九宫格运动（内部沿用原 50ms 稳定等待） */
 static uint8_t g_stop_code = 0;   /* 停车原因码：见 halt_blink()，LED 闪几下就是几 */
 static int8_t  g_last_turn_dir = 0;  /* +1 右 / -1 左，丢线时先朝这边摸 */
 static int8_t  g_last_pid_dir  = 0;  /* 最后一次 PID 修正方向 */
 
+/* 本次两轮增量折合为沿转向方向前进的轮式弧长(cm)：
+ * 双轮=(外轮前进-内轮后退)/2；只右轮(1)或只左轮(2)时单轮走的是整段弧长，不能取半。
+ * dir>0 右转：左轮前进、右轮后退；dir<0 左转相反。 */
+static float turn_wheel_step(float dl, float dr, int32_t dir)
+{
+    float d;
+    if (g_odo_src == 1u) {
+        d = (dir > 0) ? -dr : dr;
+        return (d > 0.0f) ? d : 0.0f;
+    }
+    if (g_odo_src == 2u) {
+        d = (dir > 0) ? dl : -dl;
+        return (d > 0.0f) ? d : 0.0f;
+    }
+    d = (dir > 0) ? (dl - dr) : (dr - dl);
+    return (d > 0.0f) ? d * 0.5f : 0.0f;
+}
+
 /* deg > 0 右转，deg < 0 左转。两轮反向原地转。 */
-static int8_t turn_deg(float deg)
+static int8_t turn_deg_wheel(float deg)
 {
     float need, got;
-    uint32_t t0, t_stall;
+    uint32_t t0, t_stall, t_ramp;
     float stall_ref;
     int32_t dir;
 
     if (deg == 0.0f) return 1;
 
     need = 3.14159265f * WHEEL_BASE_CM * (deg > 0 ? deg : -deg) / 360.0f;
-    need *= TURN_SCALE;
+    need *= (deg > 0.0f) ? TURN_SCALE_RIGHT : TURN_SCALE_LEFT;
 
     got = 0.0f;
     t0 = millis();
@@ -850,15 +1873,10 @@ static int8_t turn_deg(float deg)
     dir = (deg > 0) ? 1 : -1;
 
     odo_drain();          /* 丢掉停下来的滑行计数 */
-
-    uart_str("  turn ");
-    uart_int((int32_t)deg);
-    uart_str(" deg, need=");
-    uart_int((int32_t)(need * 10.0f));
-    uart_str("mm/wheel\r\n");
+    t_ramp = millis();
 
     while (got < need) {
-        float dl, dr, d;
+        float dl, dr;
         int32_t sp;
 
         if (poll_cmd()) { motor_stop(); return 0; }
@@ -869,11 +1887,27 @@ static int8_t turn_deg(float deg)
 
         odom_take2(&dl, &dr);
 
-        /* 只有两轮位移差才是转角，直行滑行差≈0 不计入 */
-        d = (dir > 0) ? (dl - dr) : (dr - dl);
-        if (d > 0.0f) got += d * 0.5f;
+        /* 只有两轮位移差才是转角，直行滑行差≈0 不计入。
+           一帧 >1cm 只可能是 16 位计数器进位上/下溢判错（或取数漏一次进位），
+           这种帧必须丢掉，否则一次就把整个转角算完，转弯被"吞掉"。 */
+        if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+            g_odo_glitch++;
+            odo_drain();
+        } else {
+            got += turn_wheel_step(dl, dr, dir);
+        }
 
         sp = speed_for(need - got, SPEED_TURN);
+        /* 软起步：从静止一下给 520，轮子先打滑再咬住，每次转多少全看
+           地面和电池电压，这就是「转角随机、改系数没用」的主因。
+           前 150ms 从 300 线性升到目标速度。 */
+        {
+            uint32_t el = (uint32_t)(millis() - t_ramp);
+            if (el < 150u) {
+                int32_t cap = 300 + (int32_t)((SPEED_TURN - 300) * (int32_t)el / 150);
+                if (sp > cap) sp = cap;
+            }
+        }
         if (dir > 0) motor_set(-sp,  sp);
         else         motor_set( sp, -sp);
 
@@ -898,14 +1932,480 @@ static int8_t turn_deg(float deg)
         led_set(0);
     }
 
-    motor_stop();
-    delay_ms(STOP_BRAKE_MS);
-    uart_str("  turn done, walked=");
-    uart_int((int32_t)(got * 10.0f));
-    uart_str("mm\r\n");
+    motor_stop();                    /* 主动刹车：剩下的只是制动瞬间的滑行 */
+    {
+        uint32_t t_end = millis();
+        uint8_t k;
+        float dl, dr;
+
+        /* 制动滑行也算转角：边刹边读，直到轮停住或 200ms */
+        while (got < need && (uint32_t)(millis() - t_end) < 200u) {
+            odom_take2(&dl, &dr);
+            if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+                g_odo_glitch++;
+            } else {
+                got += turn_wheel_step(dl, dr, dir);
+            }
+            delay_ms(2);
+        }
+        /* 回退：九宫格格内转向用原 50ms；普通段保留 25ms */
+        delay_ms(g_grid_busy ? GRID_BRAKE_MS : STOP_BRAKE_MS);
+
+        /* 制动后还差一点：小脉冲补转，最多 4 次 */
+        for (k = 0u; k < 4u && got < need; k++) {
+            int32_t cs = 160;
+            if (poll_cmd()) { motor_stop(); return 0; }
+            if (dir > 0) motor_set(-cs,  cs);
+            else         motor_set( cs, -cs);
+            delay_ms(14);
+            motor_stop();
+            t_end = millis();
+            while ((uint32_t)(millis() - t_end) < 40u && got < need) {
+                odom_take2(&dl, &dr);
+                if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+                    g_odo_glitch++;
+                } else {
+                    got += turn_wheel_step(dl, dr, dir);
+                }
+                delay_ms(2);
+            }
+            delay_ms(15);
+        }
+    }
+    g_center_i = 35;
     g_last_turn_dir = (int8_t)dir;
     g_turn_cut = 0;
     return 1;
+}
+
+/* 陀螺仪闭环原地转：名义单位仍与 turn_deg(deg) 一致，deg>0 右转(顺时针)。
+ * 轮式里程同时累计，只作三件事：起步堵转/编码器监测、陀螺失效时无缝切换回轮式、
+ * 日志对比。实际停止判据是 MPU6050 的偏航积分，不再依赖 TURN_SCALE_LEFT/RIGHT。 */
+/* 制动停稳后的终端验收：轨道实际角度并不完全等于几何角，只要灰度已经
+ * 压在中间附近，剩余航向误差在 GYRO_PID_TAKEOVER_MAX_DEG 内就交给外层找线、
+ * 直行 PID 或九宫格灰度居中继续修正。陀螺只保留粗定位，不再与灰度争最后几度。
+ * 返回 1=灰度可接管；0=偏离过大/未见到线，仍需陀螺修粗差。 */
+static uint8_t gyro_gray_takeover_ok(float err)
+{
+    int16_t vs = 0, non = 0, e;
+    g_center_i = 35;                  /* 从正中重新选最近连续簇，不带入转弯前的中心 */
+    e = sense_err(&vs, &non);
+    (void)vs; (void)non;
+    g_gyro_gray_e = e;
+    if (e == 999) return 0u;
+    if (e > GYRO_PID_TAKEOVER_E || e < -GYRO_PID_TAKEOVER_E) return 0u;
+    if (err > GYRO_PID_TAKEOVER_MAX_DEG || err < -GYRO_PID_TAKEOVER_MAX_DEG) return 0u;
+    g_center_i = 35;
+    g_gyro_takeover = 2u;
+    return 1u;
+}
+
+static int8_t turn_deg_gyro(float deg)
+{
+    float target, need_cm, scale, got_w, angle, best_g, wheel_at_best;
+    uint32_t t0, t_stall, t_gprog, t_ramp, t_end;
+    int32_t dir;
+    uint8_t err_run = 0u, gyro_lost = 0u;
+
+    g_gyro_creep_tries = 0u;
+    g_gyro_creep_pwm_used = 0;
+    g_gyro_cut_x10 = 0;
+    g_gyro_brake_x10 = 0;
+    g_gyro_cut_angle_deg = 0.0f;
+    g_gyro_cut_rate_dps = 0.0f;
+    g_gyro_cut_rate_x10 = 0;
+    g_gyro_lead_x10 = 0;
+    g_gyro_coast_x10 = 0;
+    g_gyro_gray_e = 999;
+    g_gyro_takeover = 0u;
+    if (deg == 0.0f) return 1;
+    target = (deg > 0.0f) ? deg : -deg;
+    scale = (deg > 0.0f) ? TURN_SCALE_RIGHT : TURN_SCALE_LEFT;
+    need_cm = 3.14159265f * WHEEL_BASE_CM * target / 360.0f * scale;
+    dir = (deg > 0.0f) ? 1 : -1;
+    got_w = 0.0f;
+    angle = 0.0f;
+    best_g = 0.0f;
+    wheel_at_best = 0.0f;
+
+    odo_drain();
+    gyro_begin();
+    t0 = millis();
+    t_stall = t0;
+    t_gprog = t0;
+    t_ramp = t0;
+
+    while (1) {
+        uint32_t now;
+        float dl, dr, prog_g, rem, remain, cap_f;
+        float omega_g = 0.0f, lead_deg = 0.0f;
+        int32_t sp, cap;
+
+        if (poll_cmd()) { motor_stop(); return 0; }
+        if (g_paused) {
+            /* 暂停到达：先短接电机，但继续积分这段制动惯性角并累计同向轮式弧长；
+               停稳后才进入按键等待，恢复时 resync 只丢掉已静止的等待时间。 */
+            uint32_t tp = millis(), pd;
+            uint8_t still = 0u, pause_lost = 0u;
+            motor_stop();
+            while (1) {
+                float dlp, drp;
+                odom_take2(&dlp, &drp);
+                if (dlp < -1.0f || dlp > 1.0f || drp < -1.0f || drp > 1.0f) {
+                    g_odo_glitch++;
+                } else {
+                    got_w += turn_wheel_step(dlp, drp, dir);
+                }
+                angle += gyro_update_deg();
+                if (!g_gyro_last_ok) {
+                    if (++err_run > 20u) { pause_lost = 1u; motor_stop(); break; }
+                } else {
+                    err_run = 0u;
+                }
+                pd = (uint32_t)(millis() - tp);
+                if (pd >= (uint32_t)(g_grid_busy ? GRID_BRAKE_MS : STOP_BRAKE_MS)) {
+                    if (dlp > -0.005f && dlp < 0.005f && drp > -0.005f && drp < 0.005f) still++;
+                    else still = 0u;
+                    if (still >= 4u) break;
+                }
+                if (pd >= GYRO_BRAKE_MAX_MS) break;
+                delay_ms(2);
+            }
+            pd = (uint32_t)(millis() - tp);
+            t0 += pd;
+            t_stall += pd;
+            t_gprog += pd;
+            t_ramp += pd;
+            if (pause_lost) {
+                g_gyro_ok = 0u;
+                uart_str("  !! [gyro] I2C read lost while pausing -> wheel-odometer fallback\n");
+            }
+            wait_if_paused();
+            if (g_pause_ms) {
+                t0 += g_pause_ms;
+                t_stall += g_pause_ms;
+                t_gprog += g_pause_ms;
+                t_ramp += g_pause_ms;
+            }
+            gyro_resync();
+            if (poll_cmd()) { motor_stop(); return 0; }
+            if (pause_lost) {
+                remain = need_cm - got_w;
+                if (remain <= 0.05f) {
+                    g_center_i = 35; g_last_turn_dir = (int8_t)dir; g_turn_cut = 0; return 1;
+                }
+                return turn_deg_wheel((float)dir * remain * 360.0f / (3.14159265f * WHEEL_BASE_CM * scale));
+            }
+            continue;
+        }
+
+        odom_take2(&dl, &dr);
+        if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+            g_odo_glitch++;
+            odo_drain();
+        } else {
+            got_w += turn_wheel_step(dl, dr, dir);
+        }
+
+        angle += gyro_update_deg();
+        now = millis();
+        if (!g_gyro_last_ok) {
+            if (++err_run > 20u) {
+                g_gyro_ok = 0u;
+                uart_str("  !! [gyro] I2C read lost during turn -> wheel-odometer fallback\n");
+                motor_stop();
+                remain = need_cm - got_w;
+                if (remain <= 0.05f) {
+                    g_center_i = 35; g_last_turn_dir = (int8_t)dir; g_turn_cut = 0; return 1;
+                }
+                return turn_deg_wheel((float)dir * remain * 360.0f / (3.14159265f * WHEEL_BASE_CM * scale));
+            }
+        } else {
+            err_run = 0u;
+        }
+
+        prog_g = (float)dir * angle;
+        if (prog_g > best_g + 0.25f) {
+            best_g = prog_g;
+            wheel_at_best = got_w;
+            t_stall = now;
+            t_gprog = now;
+        }
+        /* 两个轮子明确在转，陀螺却连续没有角度进展：传感器/符号问题，退回轮式。 */
+        if ((uint32_t)(now - t_gprog) > GYRO_FAIL_MS && (got_w - wheel_at_best) > 0.5f) {
+            g_gyro_ok = 0u;
+            uart_str("  !! [gyro] no angle progress while wheels move -> wheel-odometer fallback\n");
+            motor_stop();
+            remain = need_cm - got_w;
+            if (remain <= 0.05f) {
+                g_center_i = 35; g_last_turn_dir = (int8_t)dir; g_turn_cut = 0; return 1;
+            }
+            return turn_deg_wheel((float)dir * remain * 360.0f / (3.14159265f * WHEEL_BASE_CM * scale));
+        }
+
+        /* 提前切停：不是等到已转够角度才松油门。若当前角速度在短接制动tau内
+         * 还会继续转 lead_deg，那么 prog_g+lead_deg 已到目标就立即停机，
+         * 让惯性把车带到目标附近。先慢后修，不先把车高速甩过目标。 */
+        if (g_gyro_last_ok) {
+            omega_g = (float)dir * (float)g_gyro_sign * g_gyro_last_rate_dps * GYRO_YAW_CAL;
+            if (omega_g > 0.0f) {
+                int32_t ti = (dir > 0) ? 0 : 1;
+                lead_deg = omega_g * g_gyro_lead_tau_ms[ti] * 0.001f;
+            }
+        }
+        if (prog_g >= target || (g_gyro_last_ok && omega_g > 0.0f && prog_g >= GYRO_LEAD_MIN_PROGRESS_DEG && prog_g + lead_deg >= target)) {
+            g_gyro_cut_x10 = (int32_t)(angle * 10.0f);
+            g_gyro_cut_angle_deg = angle;
+            g_gyro_cut_rate_dps = (g_gyro_last_ok) ? omega_g : 0.0f;
+            g_gyro_cut_rate_x10 = (int32_t)(g_gyro_cut_rate_dps * 10.0f);
+            g_gyro_lead_x10 = (int32_t)(lead_deg * 10.0f);
+            break;
+        }
+
+        /* 角度减速曲线：最后 GYRO_SLOW_DEG 度从 SPEED_TURN 线性降到 GYRO_MIN_PWM。 */
+        rem = target - prog_g;
+        if (rem < GYRO_SLOW_DEG) {
+            sp = GYRO_MIN_PWM + (int32_t)((float)(SPEED_TURN - GYRO_MIN_PWM) * rem / GYRO_SLOW_DEG);
+            if (sp < GYRO_MIN_PWM) sp = GYRO_MIN_PWM;
+        } else {
+            sp = SPEED_TURN;
+        }
+        /* 原有软起步：前 150ms 从 300 线性升到 SPEED_TURN，减少起步打滑。 */
+        {
+            uint32_t el = (uint32_t)(millis() - t_ramp);
+            if (el < 150u) {
+                cap = 300 + (int32_t)((SPEED_TURN - 300) * (int32_t)el / 150);
+                cap_f = (float)cap;
+                if ((float)sp > cap_f) sp = cap;
+            }
+        }
+        if (dir > 0) motor_set(-sp, sp);
+        else         motor_set(sp, -sp);
+
+        if ((uint32_t)(millis() - t_stall) > STALL_MS) {
+            motor_stop();
+            g_turn_cut = 1;
+            g_stop_code = 3u;
+            gyro_turn_log(deg, angle, got_w, target);
+            uart_str("  ** STALL: no gyro rotation while turning **\n");
+            return -1;
+        }
+        if ((uint32_t)(millis() - t0) > TURN_TIMEOUT_MS) {
+            motor_stop();
+            g_turn_cut = 1;
+            g_stop_code = 4u;
+            gyro_turn_log(deg, angle, got_w, target);
+            uart_str("  ** TIMEOUT: gyro turn **\n");
+            return -1;
+        }
+
+        led_set(1);
+        delay_ms(2);
+        led_set(0);
+    }
+
+    /* 主动短接制动。制动期间继续读陀螺（不能清零，否则丢掉真实过冲）；同时等轮子停稳。 */
+    motor_stop();
+    t_end = millis();
+    {
+        uint8_t still = 0u, gstable = 0u;
+        while (1) {
+            uint32_t el;
+            float dl, dr, dt;
+            odom_take2(&dl, &dr);
+            if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+                g_odo_glitch++;
+            } else {
+                got_w += turn_wheel_step(dl, dr, dir);
+            }
+            dt = gyro_update_deg();
+            angle += dt;
+            if (!g_gyro_last_ok) {
+                if (++err_run > 20u) {
+                    g_gyro_ok = 0u;
+                    uart_str("  !! [gyro] I2C read lost during brake -> wheel-odometer fallback\n");
+                    {
+                        float remain = need_cm - got_w;
+                        if (remain <= 0.05f) {
+                            g_center_i = 35; g_last_turn_dir = (int8_t)dir; g_turn_cut = 0; return 1;
+                        }
+                        return turn_deg_wheel((float)dir * remain * 360.0f / (3.14159265f * WHEEL_BASE_CM * scale));
+                    }
+                }
+                gstable = 0u;
+            } else {
+                err_run = 0u;
+                if (g_gyro_last_rate_dps > -GYRO_SETTLE_DPS && g_gyro_last_rate_dps < GYRO_SETTLE_DPS) gstable++;
+                else gstable = 0u;
+            }
+            el = (uint32_t)(millis() - t_end);
+            if (el >= (uint32_t)(g_grid_busy ? GRID_BRAKE_MS : STOP_BRAKE_MS)) {
+                if (dl > -0.005f && dl < 0.005f && dr > -0.005f && dr < 0.005f) still++;
+                else still = 0u;
+                if (still >= 4u && gstable >= GYRO_SETTLE_N) break;
+            }
+            if (el >= GYRO_BRAKE_MAX_MS) break;
+            delay_ms(2);
+        }
+    }
+    g_gyro_brake_x10 = (int32_t)(angle * 10.0f);
+    {
+        float coast_g = (float)dir * (angle - g_gyro_cut_angle_deg);
+        g_gyro_coast_x10 = (int32_t)(coast_g * 10.0f);
+        if (g_gyro_cut_rate_dps >= GYRO_LEAD_MIN_RATE_DPS && coast_g > 0.05f) {
+            uint8_t ti = (dir > 0) ? 0u : 1u;
+            float tau_ms = coast_g / g_gyro_cut_rate_dps * 1000.0f;
+            if (tau_ms < GYRO_LEAD_TAU_MIN_MS) tau_ms = GYRO_LEAD_TAU_MIN_MS;
+            if (tau_ms > GYRO_LEAD_TAU_MAX_MS) tau_ms = GYRO_LEAD_TAU_MAX_MS;
+            g_gyro_lead_tau_ms[ti] = tau_ms;      /* 该物理方向下一次用实测值预测 */
+        }
+    }
+
+    /* 到位后的终端微调：右转/左转脉冲各有独立的PWM与脉宽记忆。
+     * 没咬住（朝目标进展不足）-> 只加力该方向：先加PWM，满额后加脉宽。
+     * 修过头并越过目标超出容差 -> 只削弱该方向：先减半脉宽至最短，再降PWM。
+     * 每次脉冲后短接制动，持续积分直到角速率稳定或到上限，避免把残动误判为已停。 */
+    {
+        uint8_t k;
+        int32_t cpwm[2] = { GYRO_CREEP_PWM, GYRO_CREEP_PWM };   /* [0]=右转(顺时针) 脉冲 [1]=左转(逆时针) 脉冲 */
+        uint16_t cms[2] = { GYRO_CREEP_MS, GYRO_CREEP_MS };
+        float prog_before = 0.0f, moved_g = 0.0f;
+        g_gyro_creep_tries = 0u;
+        g_gyro_creep_pwm_used = 0;
+        err_run = 0u;
+        for (k = 0u; k < GYRO_CREEP_MAX; k++) {
+            float err, err_before, err_after;
+            int32_t pdir, cs;
+            uint16_t on_ms;
+            uint8_t idx;
+            uint32_t tp;
+            if (poll_cmd()) { motor_stop(); gyro_turn_log(deg, angle, got_w, target); return 0; }
+            wait_if_paused();
+            if (g_pause_ms) gyro_resync();
+            if (poll_cmd()) { motor_stop(); gyro_turn_log(deg, angle, got_w, target); return 0; }
+            err = target - (float)dir * angle;     /* >0 还差，<0 转过头了 */
+            if (err > -GYRO_STOP_TOL_DEG && err < GYRO_STOP_TOL_DEG) {
+                g_gyro_takeover = 1u;              /* 已在粗转合格窗：不补转，交给后续灰度/PID */
+                break;
+            }
+            if (gyro_gray_takeover_ok(err)) break; /* 线已居中附近：由灰度居中/直行 PID 收尾 */
+            err_before = err;
+            pdir = (err > 0.0f) ? dir : -dir;      /* 朝目标实际需要的转向 */
+            idx = (pdir > 0) ? 0u : 1u;
+            cs = cpwm[idx];
+            on_ms = cms[idx];
+            g_gyro_creep_tries = (uint32_t)(k + 1u);
+            g_gyro_creep_pwm_used = cs;
+            prog_before = (float)dir * angle;
+            if (pdir > 0) motor_set(-cs, cs);
+            else          motor_set(cs, -cs);
+            tp = millis();
+            while ((uint32_t)(millis() - tp) < on_ms) {
+                angle += gyro_update_deg();
+                if (!g_gyro_last_ok) {
+                    if (++err_run > 20u) { gyro_lost = 1u; break; }
+                } else {
+                    err_run = 0u;
+                }
+                delay_ms(2);
+            }
+            motor_stop();
+            if (gyro_lost) break;
+            tp = millis();
+            {
+                uint8_t stable_rate = 0u;
+                while (1) {
+                    uint32_t el;
+                    angle += gyro_update_deg();
+                    if (!g_gyro_last_ok) {
+                        stable_rate = 0u;
+                        if (++err_run > 20u) { gyro_lost = 1u; break; }
+                    } else {
+                        err_run = 0u;
+                        if (g_gyro_last_rate_dps > -GYRO_SETTLE_DPS && g_gyro_last_rate_dps < GYRO_SETTLE_DPS) stable_rate++;
+                        else stable_rate = 0u;
+                    }
+                    el = (uint32_t)(millis() - tp);
+                    if (el >= GYRO_CREEP_COAST_MS && stable_rate >= GYRO_SETTLE_N) break;
+                    if (el >= GYRO_BRAKE_MAX_MS) break;
+                    delay_ms(2);
+                }
+            }
+            if (gyro_lost) break;
+            /* Positive means this physical pulse moved in the direction needed to reduce err_before. */
+            moved_g = (((float)dir * angle) - prog_before) * ((err_before > 0.0f) ? 1.0f : -1.0f);
+            err_after = target - (float)dir * angle;
+            uart_num("    [creep] n=", (int32_t)(k + 1u));
+            uart_num(" pwm=", cs);
+            uart_num(" ms=", (int32_t)on_ms);
+            uart_num(" moved_x10=", (int32_t)(moved_g * 10.0f));
+            uart_num(" err_before_x10=", (int32_t)(err_before * 10.0f));
+            uart_num(" err_after_x10=", (int32_t)(err_after * 10.0f));
+            uart_num(" rerr=", (int32_t)g_gyro_read_errs);
+            uart_str("\n");
+            if (moved_g < GYRO_CREEP_PROGRESS_DEG) {
+                if (cpwm[idx] < GYRO_CREEP_PWM_MAX) {
+                    cpwm[idx] += GYRO_CREEP_PWM_STEP;
+                    if (cpwm[idx] > GYRO_CREEP_PWM_MAX) cpwm[idx] = GYRO_CREEP_PWM_MAX;
+                } else if (cms[idx] < GYRO_CREEP_MS) {
+                    cms[idx]++;
+                }
+            } else if ((err_before * err_after) < 0.0f && (err_after >= GYRO_STOP_TOL_DEG || err_after <= -GYRO_STOP_TOL_DEG)) {
+                /* This direction crossed the target too far: remember a weaker pulse for it only. */
+                if (cms[idx] > GYRO_CREEP_MS_MIN) {
+                    uint16_t half = (uint16_t)(cms[idx] / 2u);
+                    if (half < GYRO_CREEP_MS_MIN) half = GYRO_CREEP_MS_MIN;
+                    cms[idx] = half;
+                } else if (cpwm[idx] > GYRO_CREEP_PWM_MIN) {
+                    cpwm[idx] -= GYRO_CREEP_PWM_DOWN_STEP;
+                    if (cpwm[idx] < GYRO_CREEP_PWM_MIN) cpwm[idx] = GYRO_CREEP_PWM_MIN;
+                }
+            } else if ((err_after > GYRO_CREEP_FAR_DEG || err_after < -GYRO_CREEP_FAR_DEG) &&
+                       err_before * err_after > 0.0f && moved_g < 0.5f * ((err_before > 0.0f) ? err_before : -err_before)) {
+                /* 咬住且方向正确，但离目标仍较远而每发只挪一点：逐步加大该方向出力，
+                 * 先把大残差快点补回来；越过目标时由上面的阻尼分支自动收力。 */
+                if (cpwm[idx] < GYRO_CREEP_PWM_MAX) {
+                    cpwm[idx] += GYRO_CREEP_PWM_STEP;
+                    if (cpwm[idx] > GYRO_CREEP_PWM_MAX) cpwm[idx] = GYRO_CREEP_PWM_MAX;
+                }
+            }
+        }
+        if (gyro_lost) {
+            motor_stop();
+            g_gyro_ok = 0u;
+            uart_str("  !! [gyro] I2C read lost during final correction -> pose not trusted, stop\n");
+        }
+    }
+
+    {
+        float final_err = target - (float)dir * angle;
+        if (!gyro_lost && g_gyro_takeover == 0u) {
+            if (final_err > -GYRO_STOP_TOL_DEG && final_err < GYRO_STOP_TOL_DEG) {
+                g_gyro_takeover = 1u;
+            } else {
+                (void)gyro_gray_takeover_ok(final_err); /* last pulse may have brought the line into range */
+            }
+        }
+    }
+    gyro_turn_log(deg, angle, got_w, target);
+    if (gyro_lost || g_gyro_takeover == 0u) {
+        motor_stop();
+        g_turn_cut = 1;
+        g_stop_code = 9u;
+        uart_str("  ** TURN FAIL: gyro residual outside coarse window and no gray takeover (or read lost) **\n");
+        return -1;
+    }
+    g_center_i = 35;
+    g_last_turn_dir = (int8_t)dir;
+    g_turn_cut = 0;
+    return 1;
+}
+
+/* 原地转唯一入口：陀螺就绪走角度闭环；未接/标定被拒/运行中失效走原轮式里程。 */
+static int8_t turn_deg(float deg)
+{
+    if (GYRO_EN && g_gyro_ok) return turn_deg_gyro(deg);
+    return turn_deg_wheel(deg);
 }
 
 /* ============ 不停车转弯（原固件方案）============
@@ -956,8 +2456,13 @@ static int8_t turn_roll(int16_t deg)
         t_stall += g_pause_ms;
 
         odom_take2(&dl, &dr);
-        d = (dir > 0) ? (dl - dr) : (dr - dl);
-        if (d > 0.0f) got += d * 0.5f;
+        if (g_odo_src) {
+            d = (dir > 0) ? -dr : dr;
+            if (d > 0.0f) got += d;
+        } else {
+            d = (dir > 0) ? (dl - dr) : (dr - dl);
+            if (d > 0.0f) got += d * 0.5f;
+        }
 
         if (dir > 0) motor_set(v_in,  v_out);   /* 右转：右内 左外 */
         else         motor_set(v_out, v_in);    /* 左转：左内 右外 */
@@ -982,7 +2487,7 @@ static int8_t turn_roll(int16_t deg)
     }
 
     motor_stop();
-    delay_ms(STOP_BRAKE_MS);
+    delay_ms(g_grid_busy ? GRID_BRAKE_MS : STOP_BRAKE_MS);
     uart_str("  roll done, walked=");
     uart_int((int32_t)(got * 10.0f));
     uart_str("mm\r\n");
@@ -1027,12 +2532,15 @@ static int scan_any_line(void)
     return 0;
 }
 
-/* 原地转 deg；转到、或途中任一路压线就停。1=见到线 0=没见到 -1=按了 x */
+/* 原地转 deg；转到、或途中任一路压线就停。1=见到线 0=没见到 -1=按了 x 或堵转 */
 static int scan_rot(float deg, int32_t dir)
 {
-    float need = 3.14159265f * WHEEL_BASE_CM * (deg > 0 ? deg : -deg) / 360.0f * TURN_SCALE;
-    float got = 0.0f;
-    uint32_t t0 = millis();
+    /* dir 是物理方向，不要再按镜像翻一次：计划转向的镜像已经在
+       turn_exec(mir_deg) 里做完，这里再翻会双重镜像，找线往反方向转。 */
+    float need = 3.14159265f * WHEEL_BASE_CM * (deg > 0 ? deg : -deg) / 360.0f
+               * ((dir > 0) ? TURN_SCALE_RIGHT : TURN_SCALE_LEFT);
+    float got = 0.0f, stall_ref = 0.0f;
+    uint32_t t0 = millis(), t_stall = millis();
     int32_t sp;
 
     odo_drain();   /* 先丢掉残留 */
@@ -1040,12 +2548,34 @@ static int scan_rot(float deg, int32_t dir)
     while (got < need) {
         float dl, dr, d;
         if (poll_cmd()) { motor_stop(); return -1; }
+        wait_if_paused();
+        t0 += g_pause_ms;
+        t_stall += g_pause_ms;
+        if (poll_cmd()) { motor_stop(); return -1; }
 
         odom_take2(&dl, &dr);
-        d = (dir > 0) ? (dl - dr) : (dr - dl);
-        if (d > 0.0f) got += d * 0.5f;
+        if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+            g_odo_glitch++;
+        } else if (g_odo_src) {
+            float sw = (g_odo_src == 2u) ? dl : dr;   /* 2 = 只用左轮 */
+            d = (dir > 0) ? -sw : sw;
+            if (d > 0.0f) got += d;
+        } else {
+            d = (dir > 0) ? (dl - dr) : (dr - dl);
+            if (d > 0.0f) got += d * 0.5f;
+        }
 
-        if (scan_any_line()) { motor_stop(); return 1; }
+        if (got - stall_ref > 0.2f) {
+            stall_ref = got;
+            t_stall = millis();
+        } else if ((uint32_t)(millis() - t_stall) > STALL_MS) {
+            motor_stop();
+            g_stop_code = 3u;
+            uart_str("  ** [scan] STALL: no rotation **\r\n");
+            return -1;
+        }
+
+        if (scan_any_line()) { motor_stop(); g_center_i = 35; return 1; }
 
         sp = speed_for(need - got, SCAN_PWM);
         if (dir > 0) motor_set(-sp,  sp);
@@ -1058,26 +2588,45 @@ static int scan_rot(float deg, int32_t dir)
     }
     motor_stop();
     delay_ms(120);
-    return scan_any_line() ? 1 : 0;
+    if (scan_any_line()) { g_center_i = 35; return 1; }
+    return 0;
 }
 
-/* 后退 cm，扫到线就停。1=见到线 0=退够了 -1=按了 x */
+/* 后退 cm，扫到线就停。1=见到线 0=退够了 -1=按了 x 或堵转 */
 static int scan_back(float cm)
 {
-    float got = 0.0f;
-    uint32_t t0 = millis();
+    float got = 0.0f, stall_ref = 0.0f;
+    uint32_t t0 = millis(), t_stall = millis();
 
     odo_drain();
 
     while (got < cm) {
         float dl, dr, d;
         if (poll_cmd()) { motor_stop(); return -1; }
+        wait_if_paused();
+        t0 += g_pause_ms;
+        t_stall += g_pause_ms;
+        if (poll_cmd()) { motor_stop(); return -1; }
 
         odom_take2(&dl, &dr);
-        d = (dl + dr) * 0.5f;
-        if (d < 0.0f) got += -d;
+        if (dl < -1.0f || dl > 1.0f || dr < -1.0f || dr > 1.0f) {
+            g_odo_glitch++;
+        } else {
+            d = (dl + dr) * 0.5f;
+            if (d < 0.0f) got += -d;
+        }
 
-        if (scan_any_line()) { motor_stop(); return 1; }
+        if (got - stall_ref > 0.2f) {
+            stall_ref = got;
+            t_stall = millis();
+        } else if ((uint32_t)(millis() - t_stall) > STALL_MS) {
+            motor_stop();
+            g_stop_code = 3u;
+            uart_str("  ** [back] STALL: no moving **\r\n");
+            return -1;
+        }
+
+        if (scan_any_line()) { motor_stop(); g_center_i = 35; return 1; }
 
         motor_set(-SCAN_BACK_PWM, -SCAN_BACK_PWM);
 
@@ -1086,70 +2635,51 @@ static int scan_back(float cm)
     }
     motor_stop();
     delay_ms(120);
-    return scan_any_line() ? 1 : 0;
+    if (scan_any_line()) { g_center_i = 35; return 1; }
+    return 0;
 }
 
-/* 主入口：已在线直接放行；否则原地左右扫，扫不到后退 5cm 再扫 */
+/* 主入口：已在线直接放行。否则以转弯后的理论朝向为0度，原地左右交替
+ * 找线：先向d1一侧走SCAN_DEG，随即反向走2*SCAN_DEG到对侧同幅位置；
+ * 下一轮再向两侧各多外扩SCAN_DEG，每侧最多SCAN_SWEEP_STEPS步。
+ * 不再沿上次转弯方向先连续搜到60度；九宫格/连续弯里相邻格线通常与
+ * 当前理论朝向差约90度，先单侧深入会先碰到那条线而误当成目标线。
+ * 扫不到才后退SCAN_BACK_CM后重试。first_dir!=0时用它作为首选侧。 */
 static int8_t scan_find_line_ex(const char *why, int8_t first_dir)
 {
     int32_t r;
+    int16_t k, j;
     int8_t f;
-    int8_t d1 = (first_dir != 0) ? first_dir : +1;
+    int8_t d1 = (first_dir != 0) ? first_dir
+              : ((g_last_turn_dir != 0) ? g_last_turn_dir : (int8_t)+1);
+    float target = 0.0f;
 
-    if (scan_any_line()) {
-        uart_str("  [align] "); uart_str(why); uart_str(": on line, go\r\n");
-        return 1;
-    }
-
-    uart_str("  [align] "); uart_str(why); uart_str(": LOST -> scan in place\r\n");
-
-    if (first_dir != 0) {
-        uart_num("    first sweep dir=", d1);
-        uart_str(" (opposite of last pid fix)\r\n");
-    }
-
-    if (first_dir == 0 && g_last_turn_dir != 0) {
-        uart_num("    last turn dir=", g_last_turn_dir);
-        uart_str(", try +30deg same way\r\n");
-
-        f = (int8_t)scan_rot(SCAN_DEG, g_last_turn_dir);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-
-        uart_str("    still lost, another +30deg same way\r\n");
-        f = (int8_t)scan_rot(SCAN_DEG, g_last_turn_dir);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-
-        uart_num("    no line, turn opposite ", (int32_t)SCAN_BACK_TURN_DEG);
-        uart_str("deg, then sweep\r\n");
-        f = (int8_t)scan_rot(SCAN_BACK_TURN_DEG, -g_last_turn_dir);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-    }
+    (void)why;
+    if (scan_any_line()) return 1;
 
     for (r = 1; r <= SCAN_MAX_ROUNDS; r++) {
-        uart_num("    scan round=", r);
-        uart_str("\r\n");
-
-        f = (int8_t)scan_rot(SCAN_DEG, d1);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-
-        f = (int8_t)scan_rot(SCAN_DEG * 2.0f, -d1);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-
-        f = (int8_t)scan_rot(SCAN_DEG, d1);
-        if (f < 0) { odo_drain(); return 0; }
-        if (f == 1) goto found;
-
-        uart_str("    no line in +-30deg, back ");
-        uart_int((int32_t)(SCAN_BACK_CM * 10.0f));
-        uart_str("mm then scan again\r\n");
-
-        f = (int8_t)scan_back(SCAN_BACK_CM);
-        if (f < 0) { odo_drain(); return 0; }
+        for (k = 1; k <= SCAN_SWEEP_STEPS; k++) {
+            for (j = 0; j < 2; j++) {
+                int8_t side = (j == 0) ? d1 : (int8_t)(-d1);
+                float aim = SCAN_DEG * (float)k * (float)side;
+                float delta = aim - target;
+                float mag = (delta >= 0.0f) ? delta : -delta;
+                f = (int8_t)scan_rot(mag, (delta >= 0.0f) ? +1 : -1);
+                if (f < 0) { odo_drain(); return g_abort ? 0 : -1; }
+                if (f == 1) goto found;
+                target = aim;
+            }
+        }
+        if (target != 0.0f) {
+            /* 最后一轮停在-d1侧；沿原路对称回到理论朝向再决定是否后退。 */
+            f = (int8_t)scan_rot((target > 0.0f) ? target : -target,
+                                 (target > 0.0f) ? -1 : +1);
+            if (f < 0) { odo_drain(); return g_abort ? 0 : -1; }
+            if (f == 1) goto found;
+            target = 0.0f;
+        }
+        f = scan_back(SCAN_BACK_CM);
+        if (f < 0) { odo_drain(); return g_abort ? 0 : -1; }
         if (f == 1) goto found;
     }
 
@@ -1162,40 +2692,70 @@ static int8_t scan_find_line_ex(const char *why, int8_t first_dir)
     return -1;
 
 found:
-    uart_str("  [align] line found, continue\r\n");
     motor_stop();
     delay_ms(10);
     odo_drain();       /* 找线走的距离不计入里程表 */
+    g_center_i = 35;
     return 1;
 }
 
 static int8_t scan_find_line(const char *why) { return scan_find_line_ex(why, 0); }
 
+/* 九宫格找线救援：只在原地小角度左右摆头找线，绝不前进/后退 —— 所以不改变
+ * 里程表位置（格边位置误差不会因找线再累积）。扫到线即停；扫不到把头转回
+ * 原朝向再放行（不判死）。返回 1 = 有结论（扫到了或放弃继续），0 = 被 x 打断。 */
+static int8_t grid_recover_line(void)
+{
+    int8_t d1 = (g_last_turn_dir != 0) ? g_last_turn_dir : +1;
+    int16_t k, j;
+    int8_t f;
+    float target = 0.0f;
+
+    motor_stop();
+    delay_ms(20);
+    if (scan_any_line()) { g_center_i = 35; return 1; }
+
+    /* 理论朝向为中心，左右交替外扩：+15,-15,+30,-30（d1=+1为例）。
+     * 每侧上限GRID_SCAN_STEPS*GRID_SCAN_DEG=30度，先到目标线就停；
+     * 不在单侧连续深挖，避免把隔壁90度方向的格线当成转弯后的目标线。 */
+    for (k = 1; k <= GRID_SCAN_STEPS; k++) {
+        for (j = 0; j < 2; j++) {
+            int8_t side = (j == 0) ? d1 : (int8_t)(-d1);
+            float aim = GRID_SCAN_DEG * (float)k * (float)side;
+            float delta = aim - target;
+            float mag = (delta >= 0.0f) ? delta : -delta;
+            f = (int8_t)scan_rot(mag, (delta >= 0.0f) ? +1 : -1);
+            if (f < 0) { if (!g_abort) { g_stop_code = 3u; } return 0; }
+            if (f == 1) return 1;
+            target = aim;
+        }
+    }
+    /* 没找到线：沿原路对称回到原朝向，让下一段仍按原朝向行驶。 */
+    if (target != 0.0f) {
+        f = (int8_t)scan_rot((target > 0.0f) ? target : -target,
+                             (target > 0.0f) ? -1 : +1);
+        if (f < 0) { if (!g_abort) { g_stop_code = 3u; } return 0; }
+        if (f == 1) return 1;
+    }
+    return 1;
+}
+
+/* 九宫格专用找线：有任意一路见到线就放行，否则原地摆头扫（grid_recover_line）。
+ * 返回 1 = 有结论（扫到了或放弃继续），0 = 被 x 打断。 */
+static int8_t scan_find_line_grid(const char *why)
+{
+    (void)why;
+    if (scan_any_line()) return 1;
+    if (!grid_recover_line()) return 0;
+    return 1;
+}
+
 /* ==================== 十二、走距离（里程表引擎） ==================== */
 
-/* 三种走法：
- *   RM_FOLLOW  正常循迹，丢线按"段首/段中/段尾"三种处理（含原地找线）
- *   RM_BLIND   允许离道区：不循迹，纯里程走直
- *   RM_GRID    九宫格格边：循迹，丢线保持直行、绝不扫线
- *   RM_DUAL    双线/虚线：循迹，丢线保持直行（虚线会让传感器周期性全蓝）
- *   RM_RING    环岛/三角形：激进 PID 咬线跑完固定长度（延用旧环岛代码）
- *   RM_SPRINT  冲刺：全速
- * 返回 1=走完 0=被 x 打断 -1=堵转/超时/找线失败 */
-#define RM_FOLLOW  0u
-#define RM_BLIND   1u
-#define RM_GRID    2u
-#define RM_DUAL    3u
-#define RM_RING    4u
-#define RM_SPRINT  5u
-
-/* 岔路等位置：这些里程区间里 PID 关掉，纯靠里程走直。
- * leg 就是元素序号（1 起），from/to 是元素内已经走过的厘米数。 */
-typedef struct { uint8_t elem; float from; float to; } NoPidZone;
-static const NoPidZone NOPID_ZONES[] = {
-    {  1,   0.0,  35.0 },   /* 起点框出口：靠里程直走，别被框线带偏 */
-    {  5,   0.0,  20.0 },   /* 进九宫格前对齐 */
-};
-#define NOPID_N ((int)(sizeof(NOPID_ZONES) / sizeof(NOPID_ZONES[0])))
+/* run_cm()：按里程表直走，直行段用 PID 循迹；需要关 PID 的窗口由
+ * NOPID_ZONES 表给出。elem_no <= 0 表示九宫格格边（pure：不修正转向，
+ * 只看里程/节点横线）。sprint = 1 仅用于冲刺段（全速、不减速）。
+ * 返回 1 = 走完，0 = 被 x 打断，-1 = 堵转/超时/找线失败。 */
 
 static uint8_t in_nopid(int elem, float done)
 {
@@ -1208,53 +2768,117 @@ static uint8_t in_nopid(int elem, float done)
     return 0u;
 }
 
-static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
+/* 同一张表的 no_scan 标志：窗口内丢线不触发找线 */
+static uint8_t in_no_scan(int elem, float done)
+{
+    int k;
+    if (elem <= 0) return 0u;
+    for (k = 0; k < NOPID_N; k++) {
+        if (NOPID_ZONES[k].elem == (uint8_t)elem && NOPID_ZONES[k].no_scan &&
+            done >= NOPID_ZONES[k].from && done < NOPID_ZONES[k].to) return 1u;
+    }
+    return 0u;
+}
+
+/* SLOW_ZONES：窗口内只压低直行速度，不抬高 */
+static int32_t speed_cap(int elem, float done, int32_t sp)
+{
+    int k;
+    if (elem <= 0) return sp;
+    for (k = 0; k < SLOW_N; k++) {
+        if (SLOW_ZONES[k].elem != (uint8_t)elem) continue;
+        if (done < SLOW_ZONES[k].from || done >= SLOW_ZONES[k].to) continue;
+        {
+            int32_t want = (int32_t)SLOW_ZONES[k].speed;
+            /* 刚进区间那几厘米是从静止起步：300 带不动，先给一脚 */
+            if ((done - SLOW_ZONES[k].from) < SLOW_LAUNCH_CM && want < SLOW_LAUNCH_PWM)
+                want = SLOW_LAUNCH_PWM;
+            if (want < sp) sp = want;
+        }
+    }
+    return sp;
+}
+
+static int8_t run_cm(float target_cm, uint8_t sprint, int elem_no)
 {
     float done = 0.0f;
-    uint32_t t0 = millis(), t_stall = millis(), t_report = millis();
-    uint32_t t_lost = 0, t_junc = 0;
+    uint32_t t0 = millis(), t_stall = millis();
+    uint32_t t_lost = 0, t_junc = 0, t_glost = 0;
     uint32_t leg_to = 10000u + (uint32_t)(target_cm * 150.0f);
     float stall_ref = 0.0f;
     float e_prev = 0.0f, e_int = 0.0f;
-    int32_t last_pid = 0;
     uint8_t e_first = 1;
-    uint8_t no_pid_last = 0;
-    float acc_l = 0.0f, acc_r = 0.0f;
-    int32_t last_pl = 0, last_pr = 0;
-    uint8_t wd_l = 0, wd_r = 0;
+    uint32_t t_arm = millis();   /* 起跑时刻：最初 LOST_ARM_MS 内不判丢线 */
+    uint8_t stall_n = 0;
     int16_t last_e = 0;
     uint8_t seen_line = 0;
-
-    uint8_t  use_pid = (uint8_t)(mode != RM_BLIND);
-    uint8_t  quiet_lost = (uint8_t)(mode == RM_GRID || mode == RM_DUAL || mode == RM_BLIND);
-    uint8_t  is_ring = (uint8_t)(mode == RM_RING);
+    uint8_t snapped = 0u;
+    uint8_t seg3_aligned = 0u;   /* 第3段灰度对准已执行标记：本段只触发一次 */
+    /* elem_no <= 0 = 九宫格格边：纯里程，不修正转向、不扫线 */
+    uint8_t pure = (uint8_t)(elem_no <= 0 ? 1u : 0u);
+    uint8_t  is_ring = is_ring_elem(elem_no);
     float    kp  = is_ring ? RING_KP : KP;
     float    kd  = is_ring ? RING_KD : KD;
     float    smx = is_ring ? (float)RING_STEER_MAX : (float)STEER_MAX;
     int32_t  spd = is_ring ? RING_SPEED : SPEED_BASE;
     int32_t  wmn = is_ring ? RING_WHEEL_MIN : WHEEL_MIN;
-    float    decel = (mode == RM_GRID) ? GRID_DECEL_CM : DECEL_CM;
+
+    if (is_ring) {
+        uart_str("  [RING] aggressive PID: kp_x10=");
+        uart_int((int32_t)(kp * 10.0f));
+        uart_str(" kd_x10=");
+        uart_int((int32_t)(kd * 10.0f));
+        uart_str(" steer_max=");
+        uart_int((int32_t)smx);
+        uart_str(" speed=");
+        uart_int(spd);
+        uart_str(" wheel_min=");
+        uart_int(wmn);
+        uart_str(" boost=");
+        uart_int(RING_BOOST);
+        uart_str(" tail_no_pid(mm)=");
+        uart_int((int32_t)(PID_TAIL_CM * 10.0f));
+        uart_str("\r\n");
+    }
 
     odo_drain();          /* 上一动作残留不计入本元素 */
-    if (mode != RM_GRID && g_trim_cm > 0.0f) {
+    if (!pure && g_trim_cm > 0.0f) {
         target_cm -= g_trim_cm;
         if (target_cm < 1.0f) target_cm = 1.0f;
-        uart_str("  [trim] ");
-        uart_int((int32_t)(g_trim_cm * 10.0f));
-        uart_str("mm already walked by the roll-turn, target shortened\r\n");
         g_trim_cm = 0.0f;
     }
 
-    if (is_ring) {
-        uart_str("  [RING] aggressive PID kp=");
-        uart_int((int32_t)(kp * 20.0f));
-        uart_str(" kd=");
-        uart_int((int32_t)(kd * 20.0f));
-        uart_str(" speed=");
-        uart_int(spd);
-        uart_str("\r\n");
+    /* 元素 1 开跑：先补一脚（520 从静止可能带不动），顺便自检两轮编码器。
+       这段里程随后丢掉，不算进第一个元素。 */
+    if (elem_no == 1 && !pure) {
+        float qa, qb;
+        motor_set(700, 700);
+        delay_ms(150);
+        motor_stop();
+        odom_take2(&qa, &qb);
+        if (qa < -0.1f && qb > 0.1f) {
+            g_esl = (int8_t)(-g_esl);
+            uart_str("  !! LEFT encoder sign auto-flipped\r\n");
+        } else if (qb < -0.1f && qa > 0.1f) {
+            g_esr = (int8_t)(-g_esr);
+            uart_str("  !! RIGHT encoder sign auto-flipped\r\n");
+        } else if (qa * qb < 0.0f) {
+            uart_str("  !! both encoders negative? check motor wiring\r\n");
+        }
+        if (qa < 0.1f && qa > -0.1f && (qb > 0.3f || qb < -0.3f)) {
+            g_odo_src = 1u;
+            uart_str("  !! LEFT encoder reads 0 -> odometry uses RIGHT wheel only\r\n");
+        }
+        if (qb < 0.1f && qb > -0.1f && (qa > 0.3f || qa < -0.3f)) {
+            g_odo_src = 2u;
+            uart_str("  !! RIGHT encoder reads 0 -> odometry uses LEFT wheel only\r\n");
+        }
+        odo_drain();
+        t0      = millis();
+        t_stall = millis();
+        stall_ref = done;
+        t_arm   = millis();
     }
-    if (mode == RM_BLIND) uart_str("  [BLIND] odometry only, no PID\r\n");
 
     while (done < target_cm) {
         float dl, dr;
@@ -1271,59 +2895,133 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
         t_stall += g_pause_ms;
 
         odo_step(&dl, &dr);
-        done += (dl + dr) * 0.5f;
-        acc_l += dl; acc_r += dr;
+        if (g_odo_src == 1)      done += dr;
+        else if (g_odo_src == 2) done += dl;
+        else                     done += (dl + dr) * 0.5f;
+
+        /* 第3段走到 15cm：先停车，用八路灰度原地微调车头把线对到正中，再一次执行。
+         * grid_center_line() 末尾已 odo_drain()：原地转动的编码器计数不进本次里程；
+         * 对准耗时不计入段超时，PID/堵转状态清零后从静止继续剩余里程。 */
+        if (!pure && elem_no == 3 && !seg3_aligned && done >= SEG3_GRAY_ALIGN_CM) {
+            uint32_t t_align = millis();
+            uint32_t align_ms;
+            seg3_aligned = 1u;
+            motor_stop();
+            uart_str("  [align] seg3 gray center at mm=");
+            uart_int((int32_t)(done * 10.0f));
+            uart_str("\r\n");
+            if (!grid_center_line()) { motor_stop(); return 0; }   /* x abort */
+            align_ms = millis() - t_align;
+            t0      += align_ms;
+            t_arm   += align_ms;
+            t_stall  = millis();
+            stall_ref = done;
+            stall_n  = 0u;
+            e_first  = 1u;
+            e_int    = 0.0f;
+            last_e   = 0;
+            t_lost   = 0u;
+            t_junc   = 0u;
+            g_last_pid_dir = 0;
+            uart_str("  [align] seg3 resume\r\n");
+        }
 
         e = sense_err(&vs, &non);
+#if GRID_SNAP_NODE
+        /* 格边不再死等里程：每个节点都是十字横线，看到横线就当到节点。
+           里程比例误差、打滑都不会累积到下一格。 */
+        if (pure && done >= GRID_SNAP_MIN_CM && g_n_hard >= GRID_SNAP_POP) {
+            snapped = 1u;
+            break;
+        }
+#endif
+        /* 九宫格格边（pure）不在尾段关 PID：格边短，最后 10cm 占比大，
+           提前关 PID 会让节点前偏差撞线；普通段保留尾段关 PID。
+           环岛激进 PID 段也必须遵守同一个 PID_TAIL_CM：最后 10cm 这里得到
+           no_pid=1，随后 pid 被清零，只按里程直行，环岛段不例外。 */
+        no_pid = (uint8_t)((in_nopid(elem_no, done) ||
+                            (!pure && target_cm - done < PID_TAIL_CM)) ? 1u : 0u);
 
-        if (!use_pid) {
-            e = 999;
-        } else if (e == 999) {
-            if (t_lost == 0) t_lost = millis();
-            if (quiet_lost) {
-                e = 0;          /* 格边 / 双线 / 虚线：直着走，别扫线 */
+        if (pure) {
+            /* 格边循迹：e==999 = 八路全部丢线；持续 GRID_LOST_MS 后停车
+               原地摆头找线（不前进/后退，位置不变），找不到则保持直行。 */
+            if (e == 999) {
+                if (t_lost == 0u || (uint32_t)(millis() - t_lost) > 500u) {
+                    t_lost = millis();
+                }
+                if (done > 4.0f) {
+                    if (t_glost == 0u) t_glost = millis();
+                    else if ((uint32_t)(millis() - t_glost) >= GRID_LOST_MS) {
+                        t_glost = 0u;
+                        motor_stop();
+                        if (!grid_recover_line()) {
+                            motor_stop();
+                            if (g_abort) { return 0; }
+                            g_stop_code = 3u;
+                            return -1;
+                        }
+                        odo_drain();
+                        t_stall = millis();
+                        stall_ref = done;
+                    }
+                }
+                e = 0;
                 e_first = 1;
             } else {
-                float remain = target_cm - done;
-                uint8_t mid = (uint8_t)((done  > LEG_EDGE_CM * 0.5f &&
-                                         remain > LEG_EDGE_CM * 0.5f) ? 1 : 0);
-                uint32_t trig = mid ? MID_LOST_MS : LOST_MS;
-
-                if ((uint32_t)(millis() - t_lost) > trig) {
-                    if (mid) {
-                        int8_t af;
-                        int8_t first = (int8_t)(-g_last_pid_dir);
-                        motor_stop();
-                        uart_str("  [align] mid lost @");
-                        uart_int((int32_t)(done * 10.0f));
-                        uart_str("mm\r\n");
-                        af = scan_find_line_ex("mid lost", first);
-                        if (af == 0) { motor_stop(); return 0; }
-                        if (af < 0)  { motor_stop(); return -1; }
-                        acc_l = 0.0f; acc_r = 0.0f;
-                        wd_l = 0; wd_r = 0;
-                        t_lost = 0; t_stall = millis(); stall_ref = done;
-                        e_first = 1;
-                        e = 0;
-                    } else if (done <= LEG_EDGE_CM && !seen_line) {
-                        int8_t af;
-                        motor_stop();
-                        af = scan_find_line("head lost");
-                        if (af == 0) { motor_stop(); return 0; }
-                        if (af < 0)  { motor_stop(); return -1; }
-                        acc_l = 0.0f; acc_r = 0.0f;
-                        wd_l = 0; wd_r = 0;
-                        t_lost = 0; t_stall = millis(); stall_ref = done;
-                        e_first = 1;
-                        e = 0;
-                    } else {
-                        e = 0;      /* 元素首尾 20cm 内：保持直行 */
-                        e_first = 1;
-                    }
-                } else {
-                    e = last_e;     /* 还没判死，先按上次方向修 */
-                }
+                t_glost = 0u;
             }
+        } else if (e == 999) {  /* 八路全部丢线 */
+            {
+                float remain = target_cm - done;
+                uint8_t nosc = in_no_scan(elem_no, done);
+                uint8_t mid = 0u;
+                if (nosc) {
+                    /* 盲跑区（no_scan=1）：本来就没有线，不扫线/不刹车/不累计计时，只按里程直走 */
+                    e = 0;
+                    e_first = 1;
+                    t_lost = 0;
+                } else {
+                    mid = (uint8_t)((done > LEG_EDGE_CM && remain > LEG_EDGE_CM) ? 1 : 0);
+                    uint32_t trig = mid ? MID_LOST_MS : LOST_MS;
+                    /* 起跑最初 1s：车还没压上线，全蓝是正常的，不扫线也不急刹 */
+                    if ((uint32_t)(millis() - t_arm) < LOST_ARM_MS) trig = 0x7FFFFFFFu;
+
+                    if (t_lost == 0) t_lost = millis();
+
+                    if ((uint32_t)(millis() - t_lost) > trig) {
+                        if (mid) {
+                            /* 元素中段丢线：停车找线（扫不到会后退再扫），
+                               首扫方向取上次 PID 修正的反方向 */
+                            int8_t af;
+                            int8_t first = (int8_t)(-g_last_pid_dir);
+                            motor_stop();
+                            af = scan_find_line_ex("mid lost", first);
+                            if (af == 0) { motor_stop(); return 0; }
+                            if (af < 0)  { motor_stop(); return -1; }
+                            { float jl, jr; odom_take2(&jl, &jr); }
+                            t_lost = 0; t_stall = millis(); stall_ref = done;
+                            e_first = 1;
+                            e = 0;
+                        } else if (done <= LEG_EDGE_CM && !seen_line) {
+                            /* 元素前 LEG_EDGE_CM 内且从未见过线：原地找线 */
+                            int8_t af;
+                            motor_stop();
+                            af = scan_find_line("head lost");
+                            if (af == 0) { motor_stop(); return 0; }
+                            if (af < 0)  { motor_stop(); return -1; }
+                            { float jl, jr; odom_take2(&jl, &jr); }
+                            t_lost = 0; t_stall = millis(); stall_ref = done;
+                            e_first = 1;
+                            e = 0;
+                        } else {
+                            e = 0;      /* 元素首尾：保持直行 */
+                            e_first = 1;
+                        }
+                    } else {
+                        e = last_e;     /* 还没到判丢线时间：沿用上一帧误差 */
+                    }
+                }
+                }
         } else {
             t_lost = 0;
             last_e = e;
@@ -1331,7 +3029,7 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
         }
 
         /* 横向宽白（路口/横线）：暂停修正，免得被带偏 */
-        if (non >= JUNC_POP) t_junc = millis();
+        if (g_n_hard >= JUNC_POP) t_junc = millis();   /* 灰底不算路口 */
         frozen = (uint8_t)((t_junc && (uint32_t)(millis() - t_junc) < JUNC_HOLD_MS) ? 1 : 0);
 
         if (e != 999 && !frozen) {
@@ -1341,8 +3039,9 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
             e_int += (float)e;
             pid = kp * (float)e + KI * e_int + kd * de;
             if (is_ring) {
-                if (e >= 25)      pid += (float)RING_BOOST;
-                else if (e <= -25) pid -= (float)RING_BOOST;
+                /* 环岛咬线：大偏差时再额外补一脚差速，随后仍受 smx 上限约束 */
+                if (e >= RING_BOOST_E)       pid += (float)RING_BOOST;
+                else if (e <= -RING_BOOST_E) pid -= (float)RING_BOOST;
             }
             if (pid >  smx) pid =  smx;
             if (pid < -smx) pid = -smx;
@@ -1351,21 +3050,16 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
             e_first = 1;
         }
 
-        no_pid = (uint8_t)(use_pid ? in_nopid(elem_no, done) : 0u);
-        if (no_pid != no_pid_last) {
-            no_pid_last = no_pid;
-            if (no_pid) uart_str("  [no-pid ON] straight by odometry\r\n");
-            else        uart_str("  [no-pid OFF] pid back on\r\n");
-        }
         if (no_pid) { pid = 0.0f; e_first = 1; }
 
         last_e = e;
-        last_pid = (int32_t)pid;
 
         /* 速度 + 差速 */
-        if (mode == RM_SPRINT) sp = SPEED_LAST;
-        else if (target_cm - done < decel) sp = speed_for(target_cm - done, spd);
+        if (sprint) sp = SPEED_LAST;
+        else if (pure) sp = grid_edge_speed_for(target_cm - done);   /* 九宫格格边末端缓行 */
+        else if (target_cm - done < DECEL_CM) sp = speed_for(target_cm - done, spd);
         else sp = spd;
+        sp = speed_cap(elem_no, done, sp);      /* 限速区间表 */
 
         steer = (int32_t)(pid * STEER_SIGN);
         if (steer > 10)       g_last_pid_dir = 1;
@@ -1373,24 +3067,39 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
         pr = sp - steer;      /* e>0：线在右 → 右轮慢 → 车往右拐 */
         pl = sp + steer;
 
-        if (pr < wmn) { pr = wmn; pl = 2 * sp - pr; }
-        if (pl < wmn) { pl = wmn; pr = 2 * sp - pl; }
+        {
+            int32_t wm = (wmn > sp) ? sp : wmn;   /* 限速区里别把轮子推回上限之上 */
+            if (pr < wm) { pr = wm; pl = 2 * sp - pr; }
+            if (pl < wm) { pl = wm; pr = 2 * sp - pl; }
+        }
         if (pr > 999) pr = 999;
         if (pl > 999) pl = 999;
         if (pr < 0) pr = 0;
         if (pl < 0) pl = 0;
 
         motor_set(pr, pl);
-        last_pr = pr; last_pl = pl;
 
-        if (done - stall_ref > 0.2f) {
+        /* 堵转判据：只要任一个车轮的编码器还在动就不算堵。以前只看
+           (dl+dr)/2，两轮符号相反时平均恒≈0，明明在跑也会 800ms 后误判
+           STALL（"一碰白线就停"就是这个）。真的不动时先补一脚油门，连推
+           三次都推不动才停车。 */
+        if (done - stall_ref > 0.2f ||
+            dl > 0.03f || dl < -0.03f || dr > 0.03f || dr < -0.03f) {
             stall_ref = done;
             t_stall = millis();
         } else if ((uint32_t)(millis() - t_stall) > STALL_MS) {
-            motor_stop();
-            g_stop_code = 1u;
-            uart_str("  ** STALL: encoder not moving **\r\n");
-            return -1;
+            if (stall_n < 3u) {
+                stall_n++;
+                motor_set(700, 700);
+                delay_ms(160);
+                t_stall   = millis();
+                stall_ref = done;
+            } else {
+                motor_stop();
+                g_stop_code = 1u;
+                uart_str("  ** STALL: encoder not moving **\r\n");
+                return -1;
+            }
         }
         if ((uint32_t)(millis() - t0) > leg_to) {
             motor_stop();
@@ -1399,49 +3108,39 @@ static int8_t run_cm(float target_cm, uint8_t mode, int elem_no)
             return -1;
         }
 
-        if ((uint32_t)(millis() - t_report) >= REPORT_MS) {
-            t_report = millis();
-            uart_str("    ");
-            uart_num("d=", (int32_t)(done * 10.0f));
-            uart_str("/");
-            uart_int((int32_t)(target_cm * 10.0f));
-            uart_num("mm sp=", sp);
-            uart_num(" e=", (e == 999 ? 999 : (int32_t)e));
-            uart_num(" pid=", last_pid);
-            uart_num(" v=", vs);
-            uart_str(" n=");
-            uart_int(non);
-            uart_str("\r\n");
-            uart_str("      L pwm=");
-            uart_int(last_pl);
-            uart_str(" dL=");
-            uart_int((int32_t)(acc_l * 10.0f));
-            uart_str("mm  R pwm=");
-            uart_int(last_pr);
-            uart_str(" dR=");
-            uart_int((int32_t)(acc_r * 10.0f));
-            uart_str("mm\r\n");
-
-            if (last_pl >= 200 && acc_l < 0.15f) wd_l++; else wd_l = 0;
-            if (last_pr >= 200 && acc_r < 0.15f) wd_r++; else wd_r = 0;
-            if (wd_l >= 2) {
-                uart_str("      !! LEFT wheel: pwm>0 but no encoder motion\r\n");
-                wd_l = 0;
-            }
-            if (wd_r >= 2) {
-                uart_str("      !! RIGHT wheel: pwm>0 but no encoder motion\r\n");
-                wd_r = 0;
-            }
-            acc_l = 0.0f; acc_r = 0.0f;
-        }
-
         led_set(1);
         delay_ms(2);
         led_set(0);
     }
 
+#if GRID_SNAP_NODE
+    if (snapped) {
+        /* 看到节点横线时传感器条已压在线上，支点还在后面：
+           补走 GRID_SNAP_EXTRA_CM 再交给 grid_face 原地转。 */
+        float ex = 0.0f;
+        uint32_t tex = millis();
+        while (ex < GRID_SNAP_EXTRA_CM) {
+            float xl, xr;
+            int32_t esp;
+            if (poll_cmd()) { motor_stop(); return 0; }
+            if ((uint32_t)(millis() - tex) > 3000u) break;
+            odom_take2(&xl, &xr);
+            if (xl > -1.0f && xl < 1.0f && xr > -1.0f && xr < 1.0f) {
+                if (g_odo_src == 1)      ex += xr;
+                else if (g_odo_src == 2) ex += xl;
+                else                     ex += (xl + xr) * 0.5f;
+            }
+            esp = speed_for(GRID_SNAP_EXTRA_CM - ex, SPEED_BASE);
+            motor_set(esp, esp);
+            delay_ms(2);
+        }
+        done += ex;
+    }
+#endif
+
     motor_stop();
-    delay_ms(STOP_BRAKE_MS);
+    /* 回退：pure 模式就是九宫格 grid_edge，沿用原 50ms；普通段保留 25ms */
+    delay_ms(pure ? GRID_BRAKE_MS : STOP_BRAKE_MS);
     return 1;
 }
 
@@ -1455,10 +3154,10 @@ static uint8_t g_row = 3u, g_col = 0u, g_head = 0u;
 
 static uint8_t node_id(uint8_t r, uint8_t c) { return (uint8_t)((r << 2) | c); }
 
-/* 九宫格参数（默认值按现场：入口 (3,0) 朝北，目标 5/7/9，出口 3） */
+/* 九宫格参数（默认值按现场：入口节点 (3,0)，出口节点 3；目标格按赛道上印的号码 1..9） */
 typedef struct {
     uint8_t n;              /* 目标格个数 1..3 */
-    uint8_t cells[3];       /* 目标格 1..9（左上起行优先） */
+    uint8_t cells[3];       /* 目标格：赛道上印的号码 1..9（1 挨进格顶点，9 挨出格顶点） */
     uint8_t row, col;       /* 入口节点 */
     uint8_t head;           /* 进格后的朝向 */
     uint8_t exit_node;      /* 出口节点 */
@@ -1467,12 +3166,20 @@ typedef struct {
     float   cell_cm;
 } GridCfg;
 
-static GridCfg G = { 3u, { 5u, 7u, 9u }, 3u, 0u, 0u, 3u, 0u, 0u, GRID_CELL_CM };
+static GridCfg G = { 3u, { 3u, 4u, 9u }, 3u, 0u, 0u, 3u, 0u, 0u, GRID_CELL_CM };
 
+/* 目标格编号 = 赛道上印的号码：
+ *      1 2 3
+ *      4 5 6
+ *      7 8 9
+ *   1 紧挨进格顶点，9 紧挨出格顶点，行号沿「进格后第一段行进方向」递增。
+ * 落到模型节点（行向南、列向东）：图上格 (pr,pc) 的四个角 = 模型 (2-pc, pr) 起的那格。 */
 static uint8_t corner_of(uint8_t cell, uint8_t idx)
 {
-    uint8_t r = (uint8_t)((cell - 1u) / 3u);
-    uint8_t c = (uint8_t)((cell - 1u) % 3u);
+    uint8_t pr = (uint8_t)((cell - 1u) / 3u);   /* 图上行 0..2 */
+    uint8_t pc = (uint8_t)((cell - 1u) % 3u);   /* 图上列 0..2 */
+    uint8_t r  = (uint8_t)(2u - pc);            /* 模型行 */
+    uint8_t c  = pr;                            /* 模型列 */
     switch (idx) {
     case 0u:  return node_id(r, c);
     case 1u:  return node_id(r, c + 1u);
@@ -1492,6 +3199,7 @@ static const uint8_t CWH[4]  = { 1u, 2u, 3u, 0u };
 static const uint8_t CCWH[4] = { 2u, 3u, 0u, 1u };
 
 static uint8_t  g_ap_ok = 0u;
+static uint8_t g_plan_ok = 0u;   /* 1 = 九宫格规划已在开机时算好 */
 static uint16_t g_ap[16][NST][4];    /* [目标][出发状态][到达朝向] -> legs*64+turns，8KB */
 
 static uint8_t turn_n(uint8_t a, uint8_t b)
@@ -1545,25 +3253,73 @@ static void build_ap(void)
 /* 走一条格边：循迹到 cell 厘米（只走 GRID_EDGE_FRAC），丢线保持直行。 */
 static uint8_t grid_edge(float cell)
 {
-    int8_t rv = run_cm(cell * GRID_EDGE_FRAC, RM_GRID, -1);
+    int8_t rv = run_cm(cell * GRID_EDGE_FRAC, 0u, -1);
     if (rv == 0) { g_abort = 1; return 0u; }
     if (rv < 0)  { g_grid_fail = 1u; return 0u; }
     return 1u;
 }
 
-/* 转到 want 朝向（模型空间）；转角经 turn_exec 自动带镜像 */
-static void grid_face(uint8_t want)
+/* 找线后的微调：原地小脉冲把线拉到传感器条正中。
+ * 九宫格每次转向/出格后都调用；main 里第 1 段和第 19 段的段末转弯复用。
+ * 返回 1 = 结束（居中/超时/线丢），0 = 被 x 打断。物理反馈不套镜像。 */
+#define GRID_CENTER_TOL       4
+#define GRID_CENTER_PWM       190
+#define GRID_CENTER_PULSE_MS  8
+#define GRID_CENTER_MAX_MS    600u
+#define GRID_CENTER_MAX_STEPS 60u
+static uint8_t grid_center_line(void)
+{
+    uint32_t t0 = millis();
+    uint8_t k;
+    for (k = 0u; k < GRID_CENTER_MAX_STEPS; k++) {
+        int16_t vs = 0, non = 0, e;
+        int32_t dir;
+        if (poll_cmd()) { motor_stop(); return 0u; }
+        e = sense_err(&vs, &non);
+        (void)vs; (void)non;
+        if (e == 999) break;
+        if (e <= GRID_CENTER_TOL && e >= -GRID_CENTER_TOL) break;
+        if ((uint32_t)(millis() - t0) > GRID_CENTER_MAX_MS) break;
+        dir = (e > 0) ? 1 : -1;          /* e>0 线在右 → 物理右转 */
+        if (dir > 0) motor_set(-GRID_CENTER_PWM,  GRID_CENTER_PWM);
+        else         motor_set( GRID_CENTER_PWM, -GRID_CENTER_PWM);
+        delay_ms(GRID_CENTER_PULSE_MS);
+        motor_stop();
+        delay_ms(4);
+    }
+    motor_stop();
+    delay_ms(20);
+    odo_drain();
+    g_center_i = 35;
+    return 1u;
+}
+
+/* 转到 want 朝向（模型空间）；转角经 turn_exec 自动带镜像。
+ * 返回 1 = 到位，0 = 失败或被 x 打断（调用方看 g_abort 区分）。 */
+static uint8_t grid_face(uint8_t want)
 {
     int8_t d = (int8_t)((want + 4u - g_head) % 4u);
-    if (d == 1)      { turn_exec( GRID_TURN_DEG); }
-    else if (d == 3) { turn_exec(-GRID_TURN_DEG); }
-    else if (d == 2) {
-        turn_exec( GRID_TURN_DEG);
-        if (g_turn_cut) { g_grid_fail = 1u; return; }
-        turn_exec( GRID_TURN_DEG);
+    if (d != 0) {
+        int8_t s = (d == 3) ? -1 : 1;
+        uint8_t n = (d == 2) ? 2u : 1u;
+        uint8_t k;
+        for (k = 0u; k < n; k++) {
+            int8_t rv = turn_exec((float)s * GRID_TURN_DEG);
+            if (rv <= 0) {
+                if (!g_abort) { g_grid_fail = 1u; }
+                return 0u;
+            }
+        }
+        g_head = want;
+        if (!scan_find_line_grid("grid turn")) {
+            if (!g_abort) { g_grid_fail = 1u; }
+            return 0u;
+        }
+        if (!grid_center_line()) { return 0u; }   /* x abort */
+    } else {
+        g_head = want;
     }
-    if (g_turn_cut) { g_grid_fail = 1u; return; }
-    g_head = want;
+    return 1u;
 }
 
 /* 走到相邻节点 */
@@ -1578,8 +3334,7 @@ static uint8_t node_step(uint8_t next)
     else if (nr == g_row + 1u) { dir = 2u; }   /* 向南 */
     else                       { dir = 3u; }   /* 向西 */
 
-    grid_face(dir);
-    if (g_grid_fail) { return 1u; }
+    if (!grid_face(dir)) { return 1u; }
     if (!grid_edge(G.cell_cm)) {
         if (!g_abort) { g_grid_fail = 1u; }   /* keep 'x' distinct from a lost pose */
         return 1u;
@@ -1617,15 +3372,23 @@ static uint8_t goto_state(uint8_t dst, uint8_t want)   /* 1 = really arrived */
 /* 从某个角进圈绕一整圈：4 条边 + 3 次同向 90 度，出来朝向偏 90 度 */
 static void circle_dir(uint8_t corner_idx, uint8_t cw)
 {
-    uint8_t st = cw ? CWH[corner_idx] : CCWH[corner_idx];
+    uint8_t st = cw ? CWH[corner_idx & 3u] : CCWH[corner_idx & 3u];
     uint8_t i;
-    grid_face(st);
+    if (!grid_face(st)) { return; }
     for (i = 0u; i < 4u; i++) {
-        if (g_grid_fail) { return; }
+        if (g_grid_fail || g_abort) { return; }
         if (!grid_edge(G.cell_cm)) { return; }
         if (i < 3u) {
-            turn_exec(cw ? GRID_TURN_DEG : -GRID_TURN_DEG);
-            if (g_turn_cut) { g_grid_fail = 1u; return; }
+            int8_t rv = turn_exec(cw ? GRID_TURN_DEG : -GRID_TURN_DEG);
+            if (rv <= 0) {
+                if (!g_abort) { g_grid_fail = 1u; }
+                return;
+            }
+            if (!scan_find_line_grid("grid loop")) {
+                if (!g_abort) { g_grid_fail = 1u; }
+                return;
+            }
+            if (!grid_center_line()) { return; }     /* x abort */
         }
     }
     g_head = cw ? (uint8_t)((st + 3u) & 3u) : (uint8_t)((st + 1u) & 3u);
@@ -1633,7 +3396,7 @@ static void circle_dir(uint8_t corner_idx, uint8_t cw)
 
 /* ---- 规划：全排列 x 每格(4 角 x 2 绕向) x 入口朝向 ---- */
 
-typedef struct { uint8_t corner; uint8_t head; uint8_t cw; } LoopStep;
+typedef struct { uint8_t corner; uint8_t ci; uint8_t head; uint8_t cw; } LoopStep;
 
 static LoopStep g_ls[3];
 static uint8_t  g_lsn;
@@ -1735,12 +3498,13 @@ static void grid_plan_compute(uint8_t en, uint8_t exn)
     uint16_t code;
     uint8_t hi_ok[4], he_ok[4], nhi, nhe, k, j;
     int16_t din, dout;
-    uint8_t best_cn[3], best_hd[3], best_cw[3], best_cell[3];
+    uint8_t best_cn[3], best_ci[3], best_hd[3], best_cw[3], best_cell[3];
     uint8_t best_h0 = 0u, best_hex = 0u;
     uint16_t bestL = 0xFFFFu, bestT = 0xFFFFu, best180 = 0xFFFFu;
     uint16_t ties = 0u;
     uint16_t code_max;
     uint32_t t0 = millis();
+    (void)t0;                   /* plan timing is printed only when UART debug is on */
 
     g_lsn = 0u;
     if (n == 0u) { return; }
@@ -1856,6 +3620,7 @@ static void grid_plan_compute(uint8_t en, uint8_t exn)
                 uint8_t cell = G.cells[PERM[pi][i]];
                 best_cell[i] = cell;
                 best_cn[i]   = corner_of(cell, cq[i]);
+                best_ci[i]   = cq[i];
                 best_cw[i]   = cwv[i];
                 best_hd[i]   = cwv[i] ? CWH[cq[i]] : CCWH[cq[i]];
             }
@@ -1867,6 +3632,7 @@ static void grid_plan_compute(uint8_t en, uint8_t exn)
     g_lsn = n;
     for (i = 0u; i < n; i++) {
         g_ls[i].corner = best_cn[i];
+        g_ls[i].ci     = best_ci[i];
         g_ls[i].head   = best_hd[i];
         g_ls[i].cw     = best_cw[i];
     }
@@ -1877,8 +3643,8 @@ static void grid_plan_compute(uint8_t en, uint8_t exn)
     g_plan_t180  = best180;
 
     /* 入口 / 出口 45 度左右：由进格朝向、出格朝向反推 */
-    g_plan_in45  = (din  >= 0) ? side45(din,  (int16_t)(best_h0 * 90)) : G.in45;
-    g_plan_out45 = (dout >= 0) ? side45((int16_t)(best_hex * 90), dout) : G.out45;
+    g_plan_in45  = (din  >= 0) ? side45(din,  (int16_t)(best_h0 * 90)) : 0u;
+    g_plan_out45 = (dout >= 0) ? side45((int16_t)(best_hex * 90), dout) : 0u;
 
     uart_str("plan: order=");
     for (i = 0u; i < n; i++) { uart_int(best_cell[i]); uart_char(','); }
@@ -1892,31 +3658,45 @@ static void grid_plan_compute(uint8_t en, uint8_t exn)
     uart_str("\r\n");
 }
 
-static void grid_execute(void)
+static void grid_execute(uint8_t out45)
 {
     uint8_t i;
     for (i = 0u; i < g_lsn; i++) {
-        if (g_grid_fail) { return; }
-        if (!goto_state(g_ls[i].corner, g_ls[i].head)) { g_grid_fail = 1u; return; }
+        if (g_grid_fail || g_abort) { return; }
+        if (!goto_state(g_ls[i].corner, g_ls[i].head)) {
+            if (!g_abort) { g_grid_fail = 1u; }
+            return;
+        }
         uart_str("  loop corner="); uart_int(g_ls[i].corner);
         uart_str(" head=");  uart_int(g_ls[i].head);
+        uart_str(" ci=");    uart_int(g_ls[i].ci);
         uart_str(" cw=");    uart_int(g_ls[i].cw);
         uart_str("\r\n");
-        circle_dir(g_ls[i].corner, g_ls[i].cw);
+        circle_dir(g_ls[i].ci, g_ls[i].cw);          /* 角序号 0..3，不是节点号 */
+        if (g_grid_fail || g_abort) { return; }
     }
-    if (g_grid_fail) { return; }
+    if (g_grid_fail || g_abort) { return; }
     if (!goto_state(G.exit_node, g_plan_hex)) {    /* 按规划朝到位，out45 才一致 */
-        g_grid_fail = 1u; uart_str("  exit fail\r\n"); return;
+        if (!g_abort) { g_grid_fail = 1u; uart_str("  exit fail\r\n"); }
+        return;
     }
-    if (g_plan_out45 != 0u) {
-        turn_exec((g_plan_out45 == 2u) ? -45.0f : 45.0f);
-        if (g_turn_cut) { g_grid_fail = 1u; return; }
+    if (out45 != 0u) {
+        int8_t rv2 = turn_exec((out45 == 2u) ? -45.0f : 45.0f);
+        if (rv2 <= 0) {
+            if (!g_abort) { g_grid_fail = 1u; }
+            return;
+        }
         uart_str("  out45\r\n");
+        if (!scan_find_line_grid("grid out45")) {
+            if (!g_abort) { g_grid_fail = 1u; }
+            return;
+        }
+        if (!grid_center_line()) { return; }
     }
 }
 
-/* 九宫格整段：进格前直走 eft、偏 45 度进格、绕三个目标格、按规划朝向出格 */
-static int8_t grid_run(void)
+/* 九宫格整段：需要时先偏 45 度进格，依次绕目标格，再按规划朝向出格 */
+static int8_t grid_run_core(void)
 {
     uint8_t en  = node_id(G.row, G.col);
     uint8_t exn = G.exit_node;
@@ -1936,7 +3716,28 @@ static int8_t grid_run(void)
     uart_int(g_mirror);
     uart_str("\r\n");
 
-    grid_plan_compute(en, exn);
+    if (!g_plan_ok || g_lsn == 0u) {
+        uint32_t tq = millis();
+        (void)tq;               /* elapsed time is only logged over UART */
+        grid_plan_compute(en, exn);      /* 开机没算成时的兜底 */
+        g_plan_ok = 1u;
+        uart_num("grid: plan computed now ms=", (int32_t)(millis() - tq));
+        uart_str("\r\n");
+    } else {
+        uart_str("grid: using boot-time plan (legs=");
+        uart_int(g_plan_legs);
+        uart_str(" turns=");
+        uart_int(g_plan_turns);
+        uart_str(" t180=");
+        uart_int(g_plan_t180);
+        uart_str(" h0=");
+        uart_int(g_plan_h0);
+        uart_str(" in45=");
+        uart_int(g_plan_in45);
+        uart_str(" out45=");
+        uart_int(g_plan_out45);
+        uart_str(")\r\n");
+    }
     if (g_lsn == 0u) { uart_str("grid: no plan\r\n"); return -1; }
 
     uart_str("grid go: legs=");  uart_int(g_plan_legs);
@@ -1946,6 +3747,7 @@ static int8_t grid_run(void)
 
     {   /* entry geometry self-check (print only): the car must arrive on the diagonal */
         int16_t dg = diag_out(en, 1u);
+        (void)dg;               /* diagnostic only printed over UART */
         uart_str("grid: entry diag=");
         uart_int((int32_t)(dg < 0 ? -1 : (dg / 90)));
         uart_str(" (x90deg) plan h0="); uart_int(g_plan_h0);
@@ -1954,13 +3756,35 @@ static int8_t grid_run(void)
         uart_str("\r\n");
     }
 
-    if (G.in45 == 0u && g_plan_in45 != 0u) {
-        turn_exec((g_plan_in45 == 2u) ? -45.0f : 45.0f);
-        if (g_turn_cut) { g_grid_fail = 1u; return -1; }
+    {
+        uint8_t in45  = (G.in45  != 0u) ? G.in45  : g_plan_in45;
+        uint8_t out45 = (G.out45 != 0u) ? G.out45 : g_plan_out45;
+        int8_t rv;
+        if (G.in45 != 0u && G.in45 != g_plan_in45) {
+            uart_str("grid: in45 cfg="); uart_int(G.in45);
+            uart_str(" plan="); uart_int(g_plan_in45);
+            uart_str(" (cfg wins)\r\n");
+        }
+        if (G.out45 != 0u && G.out45 != g_plan_out45) {
+            uart_str("grid: out45 cfg="); uart_int(G.out45);
+            uart_str(" plan="); uart_int(g_plan_out45);
+            uart_str(" (cfg wins)\r\n");
+        }
+        if (in45 != 0u) {
+            rv = turn_exec((in45 == 2u) ? -45.0f : 45.0f);
+            if (rv <= 0) {
+                if (g_abort) { uart_str("grid: aborted by x\r\n"); return 0; }
+                g_grid_fail = 1u; return -1;
+            }
+            if (!scan_find_line_grid("grid in45")) {
+                if (g_abort) { uart_str("grid: aborted by x\r\n"); return 0; }
+                g_grid_fail = 1u; return -1;
+            }
+            if (!grid_center_line()) { uart_str("grid: aborted by x\r\n"); return 0; }
+        }
+        g_head = g_plan_h0;
+        grid_execute(out45);
     }
-    g_head = g_plan_h0;
-
-    grid_execute();
     if (g_abort)     { uart_str("grid: aborted by x\r\n"); return 0; }
     if (g_grid_fail) { g_stop_code = 6u; uart_str("grid: FAIL, pose lost -> stop\r\n"); return -1; }
 
@@ -1971,119 +3795,46 @@ static int8_t grid_run(void)
     return 1;
 }
 
+/* 回退九宫格相关提速：整个九宫格运动期间置位 g_grid_busy，turn_deg 据此
+ * 对格内转向沿用原 GRID_BRAKE_MS=50ms。用包装函数覆盖所有提前 return 路径。 */
+static int8_t grid_run(void)
+{
+    int8_t rv;
+    g_grid_busy = 1u;
+    rv = grid_run_core();
+    g_grid_busy = 0u;
+    return rv;
+}
+
 /* ==================== 十四、环岛 / 三叉 ==================== */
 
-/* 环岛 / 三角形：不拆边、不靠里程拐弯，用激进 PID 咬住白线走完 LEGS[] 里给的 cm，
- * 走完再用 scan_find_line() 确认回到线上。与旧固件 RING_LEG 那段逻辑相同。 */
-/* 三叉：三角形岛 3 选 1。branch 0=直行 1=右分支 2=左分支 */
-static int8_t fork_run(uint8_t branch)
-{
-    int8_t rv = 1;
-    uart_str("  fork branch=");
-    uart_int(branch);
-    uart_str("\r\n");
+/* 环岛 / 三叉没有独立例程：都是当前里程表里的普通段 + 段末 turn，
+ * 跑完后由 main 统一执行转向和找线。 */
 
-    if (branch == 1u)      rv = turn_exec( (float)FORK_DEG);
-    else if (branch == 2u) rv = turn_exec(-(float)FORK_DEG);
-    if (rv <= 0) return rv;
-    if (branch == 0u) return 1;
-    return scan_find_line("after fork");
-}
+/* ==================== 十五、路线执行 ====================
+ * 当前里程表（LEGS_NORMAL / LEGS_MIRROR）在文件顶部；一行一段，cm = 直走距离，turn = 段末转角。
+ * 特殊段：LEG_GRID 交给 grid_run()（表里 cm 被忽略），LEG_SPRINT 为
+ * 冲刺段（全速），LEG_END 只作终点。所有距离都按现场实测微调。 */
 
-/* ==================== 十五、里程表（路线） ====================
- * 写法跟旧固件 analog_route.c 的 LEGS[] 一样：一张 { cm, turn } 表，
- * 一行一段。cm = 这一段要走多少厘米，turn = 段末转角（+ 右 / - 左 / 0 不转）。
- *
- * 新赛道元素顺序：
- *   起点框 -> 三叉(3选1) -> 允许离道区 -> 九宫格 -> 双线并行+虚线
- *   -> 环岛 x2 -> 冲刺直道 -> 终点
- *
- * 表里只放长度和转角；特殊段（三叉 / 九宫格 / 环岛 / 冲刺 / 离道 / 双线）
- * 用下面的段号宏 + ZONES 表标出来，跑法在 main 里按段号分发 —— 这就是旧固件
- * RING_LEG / NOPID_ZONES / NO_SCAN_ZONES 的做法，表本身保持干净。
- *
- * 所有距离都是待现场校准的初值：跑一趟看串口打的实际 cm，把表里的数字
- * 改成实测值，不要改代码逻辑。 */
-
-/* 三叉走哪个分支（逻辑方向：1=右 2=左 0=直行）。镜像是作用在角度上的，
- * 镜像赛道下同一个逻辑分支会自动跑成物理上相反的那个口。 */
-#define FORK_BRANCH  1u
-
-/* 特殊段号（改路线时只改这里 + 下面的 LEGS 表） */
-#define LEG_FORK     4
-#define LEG_GRID     6
-#define LEG_RING1   12
-#define LEG_RING2   14
-#define LEG_SPRINT  16
-#define LEG_END     17
-
-typedef struct {
-    uint16_t cm;      /* 这一段要走多少厘米 */
-    int16_t  turn;    /* 段末转角，+ 右 / - 左 / 0 不转 */
-} Leg;
-
-/* 按 2026-12-12 决赛赛道总图（CAD 1:1，标定 S = 1.83 px/cm）重算：
- *   起点框 30x50 -> 出框向北 50 -> 45 度倒角 15.5 -> 向东 226 到三叉
- *   -> 三叉 3 选 1（偏 30 度）-> 主直道 / 允许离道区 150x30
- *   -> 九宫格（菱形边 120 = 3 格 x 40）-> 出口缺口 30 宽 x 80 高
- *   -> 直角楼梯 62 / 140 -> 双线并行 + 虚线（竖线 140 高，宽 75）
- *   -> 三角形环岛 x2（边长 50，车在角上转 60 或 72 度，用激进 PID 咬线走）
- *   -> 冲刺 / 回程直道 707（横穿全场底部，向西）-> 终点（回到起点框）
- * 数字都是 CAD 实测，长段误差约 +-3%；现场跑一趟按串口打的实际 cm 微调。
- * 只改这张表的数字，不要改下面的逻辑。 */
-static const Leg LEGS[] = {
-/*  段   cm   turn */
-    {  50,   +45 },   /*  1 起点框出来向北 50（图上标 50.00） */
-    {  15,   +45 },   /*  2 45 度倒角 15.5，再转回向东 */
-    { 226,     0 },   /*  3 向东 226 到三叉口 */
-    {   0,     0 },   /*  4 三叉 3 选 1（分支 FORK_BRANCH，转角 FORK_DEG） */
-    { 150,     0 },   /*  5 主直道 150x30（允许离道区） */
-    {   0,     0 },   /*  6 九宫格（planner 自己走：45 度进格 + 绕 3 格 + 出格） */
-    {  30,   +90 },   /*  7 出格缺口 30 宽（向东） */
-    {  80,   -90 },   /*  8 缺口 80 高（向南） */
-    {  62,   -90 },   /*  9 向东 62 接双线 */
-    { 140,   +90 },   /* 10 双线并行 + 虚线干扰（竖线 140 高） */
-    {  75,     0 },   /* 11 向东 75 进环岛 */
-    { 260,     0 },   /* 12 三角形环岛 1（激进 PID 咬线，周长现场定） */
-    {  10,     0 },   /* 13 环岛 1 -> 环岛 2 的连接 */
-    { 260,     0 },   /* 14 三角形环岛 2 */
-    {  15,   +90 },   /* 15 下到底部回程直道 */
-    { 707,     0 },   /* 16 冲刺直道 707（向西横穿全场） */
-    {   0,     0 },   /* 17 终点 */
-};
-
-#define LEG_N ((int)(sizeof(LEGS) / sizeof(LEGS[0])))
-
-/* 特殊跑法区：跟旧固件 NOPID_ZONES 同一种写法，按段号认 */
-typedef struct {
-    uint8_t seg;
-    uint8_t mode;      /* RM_BLIND / RM_DUAL */
-} Zone;
-
-static const Zone ZONES[] = {
-    { 10, RM_DUAL },   /* 双线并行 + 虚线干扰：掉线只保持直行，别被虚线带跑 */
-};
-#define ZONE_N ((int)(sizeof(ZONES) / sizeof(ZONES[0])))
-
-static uint8_t zone_mode(uint8_t seg)
-{
-    int i;
-    for (i = 0; i < ZONE_N; i++) if (ZONES[i].seg == seg) return ZONES[i].mode;
-    return RM_FOLLOW;
-}
-
+#if UART_DEBUG_EN
 static const char *leg_name(uint8_t seg)
 {
     switch (seg) {
-    case LEG_FORK:   return "3-way fork (take branch)";
     case LEG_GRID:   return "9-grid planner";
-    case LEG_RING1:  return "ring island 1 (aggressive PID)";
-    case LEG_RING2:  return "ring island 2 (aggressive PID)";
     case LEG_SPRINT: return "sprint straight 707 (west)";
     case LEG_END:    return "FINISH";
+    case  4:         return "fork: pivot 120L at right vertex";
+    case  5:         return "fork ring: right edge 50 to apex";
+    case  6:         return "fork long: left edge to lower-left corner";
+    case 14:         return "islands: pivot 150R into the loop";
+    case 15:         return "islands s1: 40 then 60L";
+    case 16:         return "islands s2: follow line";
+    case 17:         return "islands s3: 90 then 72R";
+    case 18:         return "islands s4: follow line";
     default:         return "follow line";
     }
 }
+#endif  /* UART_DEBUG_EN: route names are printed only in the serial logs */
 
 static void elem_print(int seg)
 {
@@ -2094,10 +3845,10 @@ static void elem_print(int seg)
     uart_str("] ");
     uart_str(leg_name((uint8_t)seg));
     uart_str("  cm=");
-    uart_int(LEGS[seg - 1].cm);
-    if (LEGS[seg - 1].turn) {
+    uart_int(active_legs()[seg - 1].cm);
+    if (active_legs()[seg - 1].turn) {
         uart_str(" turn=");
-        uart_int(LEGS[seg - 1].turn);
+        uart_int(active_legs()[seg - 1].turn);
     }
     uart_str("   (odo=");
     uart_int((int32_t)(g_odo_total * 10.0f));
@@ -2111,6 +3862,7 @@ static void motor_test(void)
     static const char *tag[5] = { "RIGHT +   pwm=300", "LEFT  +   pwm=300",
                                   "RIGHT -   pwm=300", "LEFT  -   pwm=300",
                                   "BOTH  +   pwm=300" };
+    (void)tag;                  /* labels only used by the serial report */
     static const int32_t pr[5] = { 300, 0, -300, 0, 300 };
     static const int32_t pl[5] = { 0, 300, 0, -300, 300 };
     int k;
@@ -2133,13 +3885,231 @@ static void motor_test(void)
     uart_str("=== done: LEFT + should be POSITIVE, LEFT - NEGATIVE ===\r\n");
 }
 
+/* 打印当前四个方向开关 */
+static void enc_state(void)
+{
+    uart_str("  state: enc sign L/R=");
+    uart_int(g_esl);
+    uart_str("/");
+    uart_int(g_esr);
+    uart_str("  motor inv L/R=");
+    uart_int(g_inv_l);
+    uart_str("/");
+    uart_int(g_inv_r);
+    uart_str("\r\n");
+}
+
+/* 电机/编码器方向自检：两轮同时 +400 走 0.8s，打印各自编码器读数。
+ * 左右同号 = 方向一致；反号 = 有一边编码器（或电机）装反了。 */
+static void drive_test(void)
+{
+    float l = 0.0f, r = 0.0f;
+    uart_str("  [d] drive test: BOTH +400 for 800ms\r\n");
+    odom_take2(&l, &r);
+    motor_set(400, 400);
+    delay_ms(800);
+    motor_stop();
+    odom_take2(&l, &r);
+    uart_str("  L mm=");
+    uart_int((int32_t)(l * 10.0f));
+    uart_str("   R mm=");
+    uart_int((int32_t)(r * 10.0f));
+    uart_str("   (same sign = ok, opposite = use a/b)\r\n");
+    enc_state();
+}
+
+/* 单轮/分档测试：pwm 给左右，ms 时长，打印两轮编码器增量 */
+static void wheel_test(int32_t prr, int32_t pll, uint16_t ms)
+{
+    float l = 0.0f, r = 0.0f;
+    odom_take2(&l, &r);
+    motor_set(prr, pll);
+    delay_ms(ms);
+    motor_stop();
+    odom_take2(&l, &r);
+    uart_str("    pwm R/L=");
+    uart_int(prr);
+    uart_str("/");
+    uart_int(pll);
+    uart_str("  L mm=");
+    uart_int((int32_t)(l * 10.0f));
+    uart_str("  R mm=");
+    uart_int((int32_t)(r * 10.0f));
+    uart_str("\r\n");
+}
+
+/* ================= 静态自检（车不动，i 键） =================
+ * 一次把「同一套代码为什么每次行为不一样」能查的都打到同一屏：
+ *   1) 编译时间戳：两次开机不一样，说明烧进去的不是同一个 bin；
+ *   2) 运行配置回显：镜像 / 里程源 / 左右编码器符号 / 电机方向；
+ *   3) 编码器静态噪声：电机停转 2s，编码器自己跳数 = 线上有干扰。
+ *      右轮是 EXTI 软件四倍频，最怕这个；虚假计数会让同一段距离每次差很多；
+ *   4) 上电基准健康度：蓝底太暗（<2500）或太亮（>3900）= 开机时车压在线
+ *      或白区上，八路阈值全错 —— 这是「同一套代码循迹行为突变」的头号原因。
+ */
+static void diag_static(void)
+{
+    uint8_t i, bad = 0u;
+    int32_t nl = 0, nr = 0, jump = 0;
+    int32_t amin = 4095, amax = 0;
+    uint32_t t0;
+    float dl, dr;
+    int16_t vs = 0, n0 = 0, e;
+
+    uart_str("\r\n=== STATIC DIAG (car must be still) ===\r\n");
+    uart_str("  build: "); uart_str(BUILD_STAMP); uart_str("\r\n");
+    uart_str("  cfg: mirror="); uart_int(g_mirror);
+    uart_str(" odo="); uart_str(g_odo_src ? "RIGHT only" : "both");
+    uart_str(" enc_sign="); uart_int(g_esl); uart_char('/'); uart_int(g_esr);
+    uart_str(" motor_inv="); uart_int(g_inv_l); uart_char('/'); uart_int(g_inv_r);
+    uart_str("\r\n  base="); uart_int(SPEED_BASE);
+    uart_str(" turn_scale L/R x100="); uart_int((int32_t)(TURN_SCALE_LEFT * 100.0f));
+    uart_char('/'); uart_int((int32_t)(TURN_SCALE_RIGHT * 100.0f));
+    uart_str(" enc_per_cm_x10="); uart_int((int32_t)(ENC_PER_CM * 10.0f));
+    uart_str("\r\n");
+    uart_str("  gyro: en="); uart_int(GYRO_EN);
+    uart_str(" online="); uart_int((int32_t)g_gyro_online);
+    uart_str(" ok="); uart_int((int32_t)g_gyro_ok);
+    uart_str(" who="); uart_int((int32_t)g_gyro_who);
+    uart_str(" sign="); uart_int((int32_t)g_gyro_sign);
+    uart_str(" bias_lsb="); uart_int(g_gyro_bias_lsb);
+    uart_str(" cal_std_x100="); uart_int((int32_t)(g_gyro_cal_std * 100.0f));
+    uart_str(" read_errs="); uart_int((int32_t)g_gyro_read_errs);
+    uart_str(" (online=0 or ok=0 -> wheel-odometer turns)\r\n");
+
+    /* 3) 电机不转 2s，编码器必须一个数都不跳 */
+    odo_drain();
+    t0 = millis();
+    while ((uint32_t)(millis() - t0) < 2000u) {
+        int32_t a, b;
+        delay_ms(100);
+        odom_take2(&dl, &dr);
+        a = (int32_t)(dl * 10000.0f);      /* 0.01mm */
+        b = (int32_t)(dr * 10000.0f);
+        nl += a; nr += b;
+        if (a < 0) a = -a;
+        if (b < 0) b = -b;
+        if (a > jump) jump = a;
+        if (b > jump) jump = b;
+    }
+    uart_str("  enc static 2s (0.01mm): L="); uart_int(nl);
+    uart_str(" R="); uart_int(nr);
+    uart_str(" max/100ms="); uart_int(jump);
+    uart_str("\r\n");
+    if (nl != 0 || nr != 0) {
+        uart_str("  !! encoder counts with motors stopped: wire noise / loose GND / no pull-up\r\n");
+    }
+
+    /* 4) 上电蓝底基准 */
+    uart_str("  boot blue baseline:");
+    for (i = 0; i < SENSOR_N; i++) {
+        uart_char(' ');
+        uart_int(g_blk[i]);
+        if (g_blk[i] < 2500u || g_blk[i] > 3900u) bad++;
+        if ((int32_t)g_blk[i] < amin) amin = (int32_t)g_blk[i];
+        if ((int32_t)g_blk[i] > amax) amax = (int32_t)g_blk[i];
+    }
+    uart_str("\r\n  line_v="); uart_int((int32_t)g_line_v);
+    uart_str(" ok_mask="); uart_int((int32_t)g_ok_mask);
+    uart_str(" spread="); uart_int(amax - amin);
+    uart_str("\r\n");
+    if (bad) {
+        uart_str("  !! baseline out of range: car sat on a line / white at power-on? recal with k\r\n");
+    }
+
+    /* 现在这一瞬间的读数：真在蓝底上，e 必须是 999 */
+    e = sense_err(&vs, &n0);
+    (void)e;                    /* diagnostic only printed over UART */
+    uart_str("  now e="); uart_int(e == 999 ? 999 : (int32_t)e);
+    uart_str(" n="); uart_int(n0);
+    uart_str(" raw:");
+    for (i = 0; i < SENSOR_N; i++) { uart_char(' '); uart_int(g_adc[i]); }
+    uart_str("\r\n=== DIAG DONE ===\r\n");
+}
+
+/* ================= 编码器里程测试模式（上电自动进入） =================
+ * 只读编码器、电机全程不动，每 200ms 打一行：
+ *   t(0.1s)  dL/dR = 这 200ms 左右轮各走了多少 mm
+ *   L/R      = 上电（或上次清零）以来左右轮累计 mm
+ *   dLR      = 左右累计差（>0 = 左轮走多了）
+ *   c        = 左右轮原始计数值（也就是里程表真正用的数）
+ * 用途：
+ *   1) 手推 100cm，看两边计数是否一致、推两次差值多少（重复性）；
+ *   2) 通电不动，看 c 自己跳不跳（线上干扰会让距离虚长）；
+ *   3) 反向推，看符号是否为负。
+ * 按键：z = 清零重新计（做重复性测试用），x = 退出，回到正常 READY 菜单。
+ */
+#if ODO_TEST_BOOT
+static void odo_test_mode(void)
+{
+    uint32_t t0 = millis();
+    float cl = 0.0f, cr = 0.0f;        /* 累计 cm */
+    int32_t cum_l = 0, cum_r = 0;      /* 累计原始计数 */
+    float dl, dr;
+
+    motor_stop();
+    odo_drain();
+    uart_str("\r\n=== ODO TEST MODE (motors are OFF) ===\r\n");
+    uart_str("push the car by hand; z=zero  x=exit to normal menu\r\n");
+    uart_str(" t(0.1s)  dL  dR |   L    R   dLR (mm) |   cL     cR (counts)\r\n");
+
+    while (!g_abort) {
+        int c;
+        int32_t a, b;
+
+        delay_ms(200);
+        c = uart_try_get();
+        if (c == 'x' || c == 'X') break;
+        if (c == 'z' || c == 'Z') {
+            cl = 0.0f; cr = 0.0f; cum_l = 0; cum_r = 0;
+            odo_drain();
+            t0 = millis();
+            uart_str("  -- zeroed --\r\n");
+            continue;
+        }
+
+        odom_take2(&dl, &dr);
+        a = (int32_t)(dl * ENC_PER_CM_L + (dl >= 0.0f ? 0.5f : -0.5f));
+        b = (int32_t)(dr * ENC_PER_CM_R + (dr >= 0.0f ? 0.5f : -0.5f));
+        cl += dl; cr += dr;
+        cum_l += a; cum_r += b;
+
+        uart_char(' ');
+        uart_int((int32_t)((uint32_t)(millis() - t0) / 100u));
+        uart_str("  ");
+        uart_int((int32_t)(dl * 10.0f));
+        uart_char(' ');
+        uart_int((int32_t)(dr * 10.0f));
+        uart_str(" | ");
+        uart_int((int32_t)(cl * 10.0f));
+        uart_char(' ');
+        uart_int((int32_t)(cr * 10.0f));
+        uart_char(' ');
+        uart_int((int32_t)((cl - cr) * 10.0f));
+        uart_str(" | ");
+        uart_int(cum_l);
+        uart_char(' ');
+        uart_int(cum_r);
+        if (dl > 8.0f || dl < -8.0f || dr > 8.0f || dr < -8.0f) {
+            uart_str("   <<< JUMP");      /* 单帧超 80mm：计数器跳变/丢帧 */
+        }
+        uart_str("\r\n");
+    }
+
+    uart_str("=== ODO TEST DONE: L="); uart_int((int32_t)(cl * 10.0f));
+    uart_str("mm R="); uart_int((int32_t)(cr * 10.0f));
+    uart_str("mm counts="); uart_int(cum_l); uart_char('/'); uart_int(cum_r);
+    uart_str(" ===\r\n");
+}
+#endif /* ODO_TEST_BOOT */
 
 /* ==================== 十六点五、停车原因（LED 闪码） ====================
  * 串口不方便看的时候，看板载 LED 闪几下就知道为什么停的：
  *   1 = 走距离时编码器 800ms 没动     2 = 走距离超时
- *   3 = 转弯时编码器没动             4 = 转弯超时
+ *   3 = 转弯/找线时编码器没动        4 = 转弯超时
  *   5 = 丢线后找线 12 轮失败          6 = 九宫格位姿丢失
  *   7 = 收到 'x' 人为中止             8 = 正常跑完
+ *   9 = 陀螺末段补转未收敛或读数丢失，位姿不可信（需检查参数/接线）
  * 节奏：短闪 code 次（亮 120ms / 灭 220ms），然后停 1.4s，循环往复。 */
 static void halt_blink(uint8_t code)
 {
@@ -2157,21 +4127,89 @@ static void halt_blink(uint8_t code)
 
 /* ==================== 十七、主程序 ==================== */
 
-/* 分段调试：也可以上电 1 秒内用串口发 s12 / o12 */
-#define START_ELEM_DEFAULT  1
-#define ONLY_ELEM_DEFAULT   0
+/* 分段调试：开机等待窗口内发 s<段> / o<段> 覆盖顶部的 START_ELEM / ONLY_ELEM */
+static int g_start_elem = START_ELEM;
+static int g_only_elem  = ONLY_ELEM;
 
-static int g_start_elem = START_ELEM_DEFAULT;
-static int g_only_elem  = ONLY_ELEM_DEFAULT;
+/* 详细路线/通道表：BOOT_VERBOSE=1 时开机打印，否则开机后按 l 打印 */
+static void print_route_full(void)
+{
+    int i;
+    int32_t total = 0;
+
+    for (i = 0; i < LEG_N; i++) total += active_legs()[i].cm;
+    (void)total;                /* route length is a UART-only report */
+    uart_num("slow zones=", SLOW_N - 1);
+    uart_str(" (elem from..to pwm)\r\n");
+    for (i = 0; i < SLOW_N; i++) {
+        if (SLOW_ZONES[i].elem == 0u) continue;
+        uart_str("  elem ");  uart_int(SLOW_ZONES[i].elem);
+        uart_str(" ");        uart_int((int32_t)(SLOW_ZONES[i].from * 10.0f));
+        uart_str("..");       uart_int((int32_t)(SLOW_ZONES[i].to * 10.0f));
+        uart_str("mm pwm ");  uart_int((int32_t)SLOW_ZONES[i].speed);
+        uart_str("\r\n");
+    }
+    uart_num("route: legs=", LEG_N);
+    uart_num("  table cm=", total);
+    uart_str("  (ring/grid/fork by leg number)\r\n");
+    for (i = 0; i < LEG_N; i++) {
+        uart_str("  ");
+        uart_int(i + 1);
+        uart_str(". ");
+        uart_str(leg_name((uint8_t)(i + 1)));
+        uart_str("  cm=");
+        uart_int(active_legs()[i].cm);
+        uart_str(" turn=");
+        uart_int(active_legs()[i].turn);
+        uart_str("\r\n");
+    }
+
+    {
+        int16_t vs0 = 0, n0 = 0;
+        int16_t e0;
+        uint8_t k2;
+        e0 = sense_err(&vs0, &n0);        /* 内部做过 adc_scan，g_adc 是最新的 */
+        (void)e0;                         /* e0 only feeds the serial report */
+        uart_num("e=", (e0 == 999 ? 999 : (int32_t)e0));
+        uart_num("  n=", n0);
+        uart_str("   (e=999 means no line under sensors)\r\n");
+        uart_str("adc ch0..ch7:");
+        for (k2 = 0; k2 < SENSOR_N; k2++) { uart_char(' '); uart_int(g_adc[k2]); }
+        uart_str("\r\nwhite 0..1000:");
+        for (k2 = 0; k2 < SENSOR_N; k2++) { uart_char(' '); uart_int(whiteness(k2)); }
+        uart_str("\r\n");
+    }
+
+    uart_str("keys: g=go z=enc-sign a/b=enc sign d=drive i=diag e/f=inv k=cal c=watch t=test m=mirror y=turn u=gyro-monitor l=log xx=abort\r\n");
+    uart_num("turn mode: roll=", TURN_ROLL);
+    uart_str("  (0 = stop and pivot, 1 = roll through)   trim=");
+    uart_int(TURN_TRIM_NEXT);
+    uart_str("\r\n");
+    uart_str("LOG(cm/deg):");
+    for (i = 0; i < LEG_N; i++) {
+        uart_char(' ');
+        uart_int(active_legs()[i].cm);
+        uart_char('/');
+        uart_int(active_legs()[i].turn);
+    }
+    uart_str("\r\n");
+    uart_str("BOOT  UART 9600 8N1 (PA9 TX / PA10 RX)\r\n");
+}
 
 int main(void)
 {
     int8_t rc = 1;
     int i_start, i_end, i;
+#if UART_DEBUG_EN
     uint32_t t_start;
-    int32_t total_cm = 0;
+    uint32_t t_run_s = 0u;       /* 提速 1：实际跑车秒数，在补发日志之前冻结 */
+    uint32_t t_boot;
+#endif
 
     sys_tick_init();
+#if UART_DEBUG_EN
+    t_boot = millis();
+#endif
     uart_init();
     led_init();
     motor_gpio_dir();
@@ -2182,8 +4220,42 @@ int main(void)
     cal_default();       /* 没标定时先按 蓝底 4095 / 白线 175 跑 */
     motor_stop();
 
-    /* 上电闪灯报版本：2 短闪 = v2.x */
-    for (int k = 0; k < 2; k++) { led_set(1); delay_ms(90); led_set(0); delay_ms(110); }
+    /* Fast boot: no power-on blink (saves 100ms); BUILD stamp is in the log. */
+    boot_tx_begin();     /* 启动日志异步排队，不阻塞标定/规划 */
+    boot_blue_start();   /* 灰度基准采样与陀螺静止标定共用同一个时间窗 */
+    gyro_init();         /* MPU6050 自检 + 静止标定零偏；失败自动回退轮式，不阻塞跑车 */
+    boot_blue_finish();  /* 若陀螺提前返回，补足剩余的灰度采样时间 */
+    /* 九宫格规划只依赖编译期常量（入口/出口/目标格/格边长），开机就先算好，
+       进格时直接执行，省掉现场那几十毫秒。计算期间串口静音，之后只打一行。 */
+    {
+        uint32_t tp = millis();
+        (void)tp;               /* planner elapsed time only logged over UART */
+        g_mute = 1u;
+        build_ap();
+        g_ap_ok = 1u;
+        grid_plan_compute((uint8_t)node_id((uint8_t)G.row, (uint8_t)G.col), G.exit_node);
+        g_plan_ok = 1u;
+        g_mute = 0u;
+        if (g_lsn == 0u) {
+            uart_str("!! grid plan FAILED at boot (check Entry/Exit/cells)\r\n");
+        } else {
+            uart_str("grid plan ready: legs="); uart_int(g_plan_legs);
+            uart_str(" turns=");                uart_int(g_plan_turns);
+            uart_str(" t180=");                 uart_int(g_plan_t180);
+            uart_str(" h0=");                   uart_int(g_plan_h0);
+            uart_str(" in45=");                 uart_int(g_plan_in45);
+            uart_str(" out45=");                uart_int(g_plan_out45);
+            uart_str(" ms=");                   uart_int((int32_t)(millis() - tp));
+            uart_str("\r\n");
+        }
+    }
+
+#if ODO_TEST_BOOT
+    g_boot_tx_on = 0u;
+    boot_tx_flush();
+    odo_test_mode();     /* 上电先进编码器里程测试，发 x 退出后继续正常流程 */
+    boot_tx_begin();
+#endif
 
     uart_str("\r\n\r\n");
     uart_str("=== analog2_route v2.0.0  gray only + odometer + grid planner ===\r\n");
@@ -2194,23 +4266,37 @@ int main(void)
     uart_num("  min=", SPEED_MIN);
     uart_num("  decel(cm x10)=", (int32_t)(DECEL_CM * 10.0f));
     uart_str("\r\n");
-    uart_num("turn scale=", (int32_t)(TURN_SCALE * 100.0f));
+    uart_str("ring aggressive PID: disabled (no ring segments); legacy kp_x10=");
+    uart_int((int32_t)(RING_KP * 10.0f));
+    uart_str(" kd_x10=");      uart_int((int32_t)(RING_KD * 10.0f));
+    uart_str(" steer_max=");   uart_int(RING_STEER_MAX);
+    uart_str(" wheel_min=");   uart_int(RING_WHEEL_MIN);
+    uart_str(" boost=");       uart_int(RING_BOOST);
+    uart_str(" speed=");       uart_int(RING_SPEED);
+    uart_str(" tail_no_pid(cm)="); uart_int((int32_t)PID_TAIL_CM);
+    uart_str("\r\n");
+    uart_str("turn scale L/R x100="); uart_int((int32_t)(TURN_SCALE_LEFT * 100.0f));
+    uart_char('/'); uart_int((int32_t)(TURN_SCALE_RIGHT * 100.0f));
+    uart_str("  need90(mm L/R)=");
+    uart_int((int32_t)(3.14159265f * WHEEL_BASE_CM * 90.0f / 360.0f * TURN_SCALE_LEFT * 10.0f));
+    uart_char('/');
+    uart_int((int32_t)(3.14159265f * WHEEL_BASE_CM * 90.0f / 360.0f * TURN_SCALE_RIGHT * 10.0f));
+    uart_str("  (TURN_ROLL=");
+    uart_int(TURN_ROLL);
+    uart_str(")\r\n");
+    uart_str("gyro: en="); uart_int(GYRO_EN);
+    uart_str(" online="); uart_int((int32_t)g_gyro_online);
+    uart_str(" ok="); uart_int((int32_t)g_gyro_ok);
+    uart_str(" who="); uart_int((int32_t)g_gyro_who);
+    uart_str(" sign="); uart_int((int32_t)g_gyro_sign);
+    uart_str(" bias="); uart_int(g_gyro_bias_lsb);
+    uart_str(" cal_std_x100="); uart_int((int32_t)(g_gyro_cal_std * 100.0f));
+    uart_str("  (u=gyro monitor / recal; fallback=wheel)\r\n");
+    uart_num("  scan_after_turn=", SCAN_AFTER_TURN);
     uart_str("/100  wheelbase(cm x10)=");
     uart_int((int32_t)(WHEEL_BASE_CM * 10.0f));
     uart_str("  enc/cm=");
     uart_int((int32_t)ENC_PER_CM);
-    uart_str("\r\n");
-    uart_num("fork turn=", FORK_DEG);
-    uart_str("deg  ring: aggressive PID, speed=");
-    uart_int(RING_SPEED);
-    uart_str(" kp=");
-    uart_int((int32_t)(RING_KP * 20.0f));
-    uart_str(" kd=");
-    uart_int((int32_t)(RING_KD * 20.0f));
-    uart_str("\r\n");
-    uart_num("turn mode: roll=", TURN_ROLL);
-    uart_str("  (0 = stop and pivot, 1 = roll through)   trim=");
-    uart_int(TURN_TRIM_NEXT);
     uart_str("\r\n");
     uart_num("grid: cell(cm x10)=", (int32_t)(G.cell_cm * 10.0f));
     uart_str(" entry=");
@@ -2223,59 +4309,67 @@ int main(void)
     for (i = 0; i < (int)G.n; i++) { uart_int(G.cells[i]); uart_char(' '); }
     uart_str("\r\n");
 
-    uart_str("LOG(cm/deg):");
-    for (i = 0; i < LEG_N; i++) {
-        uart_char(' ');
-        uart_int(LEGS[i].cm);
-        uart_char('/');
-        uart_int(LEGS[i].turn);
-    }
-    uart_str("\r\n");
-    for (i = 0; i < LEG_N; i++) total_cm += LEGS[i].cm;
-    uart_num("route: legs=", LEG_N);
-    uart_num("  table cm=", total_cm);
-    uart_str("  (ring/grid/fork by leg number)\r\n");
-    for (i = 0; i < LEG_N; i++) {
-        uart_str("  ");
-        uart_int(i + 1);
-        uart_str(". ");
-        uart_str(leg_name((uint8_t)(i + 1)));
-        uart_str("  cm=");
-        uart_int(LEGS[i].cm);
-        uart_str(" turn=");
-        uart_int(LEGS[i].turn);
+    {   int32_t tc = 0;
+        for (i = 0; i < LEG_N; i++) tc += active_legs()[i].cm;
+        (void)tc;               /* boot banner statistic only */
+        uart_num("route legs=", LEG_N);
+        uart_num("  cm=", tc);
         uart_str("\r\n");
     }
+    if (BOOT_VERBOSE) print_route_full();
+    uart_str("BUILD "); uart_str(BUILD_STAMP); uart_str("\r\n");
+    /* Keep g_boot_tx_on=1: banner, READY help and GO are all queued; UART TX runs
+       in the background during calibration polls and the run. The countdown
+       starts right now, not after serial output finishes. */
 
+#if GYRO_MONITOR_BOOT && UART_DEBUG_EN
+    g_boot_tx_on = 0u;
+    boot_tx_flush();
+    /* 上电完成蓝底基准、陀螺零偏标定并打印横幅后，自动进入陀螺监视模式。
+       监视期间电机强制停转；发 x 退出后重新开始 READY 菜单倒计时。
+       正常跑车/比赛时把 GYRO_MONITOR_BOOT 改成 0 即可跳过。 */
+    uart_str("\r\n[AUTO] entering GYRO MONITOR at power-on; keep car still, x exits to READY\r\n");
+    motor_stop();
+    gyro_monitor();
+    uart_str("  back to READY\r\n");
+#endif
+
+    /* 标定/规划完即检查 AUTO_START_MS（默认 0 = 立即开跑）。标定期间收到任意
+       字节会锁存 g_boot_hold；READY 菜单期间收到键也会取消自动起跑，按 g 开跑。 */
     {
-        int16_t vs0 = 0, n0 = 0;
-        int16_t e0;
-        uint8_t k2;
-        e0 = sense_err(&vs0, &n0);        /* 内部做过 adc_scan，g_adc 是最新的 */
-        uart_num("e=", (e0 == 999 ? 999 : (int32_t)e0));
-        uart_num("  n=", n0);
-        uart_str("   (e=999 means no line under sensors)\r\n");
-        uart_str("adc ch0..ch7:");
-        for (k2 = 0; k2 < SENSOR_N; k2++) { uart_char(' '); uart_int(g_adc[k2]); }
-        uart_str("\r\nwhite 0..1000:");
-        for (k2 = 0; k2 < SENSOR_N; k2++) { uart_char(' '); uart_int(whiteness(k2)); }
-        uart_str("\r\n");
-    }
-
-    uart_str("AUTO START in 1s.\r\n");
-    uart_str("  k=calibrate  c=watch  t=motor test  m=mirror  x=stop  s12/o12=start elem\r\n");
-
-    /* 上电 1 秒倒计时：不按键就自动开跑 */
-    {
-        uint32_t t0 = millis(), wait = AUTO_START_MS;
+        uint32_t t0 = millis();
         int num = 0, has_num = 0;
         char mode = 0;
         uint32_t x_t = 0;
         uint8_t  x_cnt = 0;
-        while ((uint32_t)(millis() - t0) < wait && !g_abort) {
+        uint8_t  go = 0, hold = g_boot_hold, hold_once = 0;
+#if UART_DEBUG_EN
+        if (g_boot_hold) {
+            /* 早到按键选择了交互菜单：只在这里等积压日志发完，恢复原来的阻塞式诊断输出 */
+            g_boot_tx_on = 0u;
+            boot_tx_flush();
+        }
+#endif
+        uart_str(g_odo_src ? "odo: RIGHT wheel only (n = toggle)\r\n"
+                              : "odo: both wheels (n = toggle)\r\n");
+        uart_str("boot: s<seg>=start at, o<seg>=only that seg, g=go, l=list\r\n");
+        uart_str("boot: start elem=");
+        uart_int(g_start_elem);
+        uart_str(g_only_elem ? " (only this seg)\r\n" : " (to the end)\r\n");
+        uart_str("boot: waiting "); uart_int((int32_t)AUTO_START_MS);
+        uart_str("ms for any key (any key cancels auto start)\r\n");
+
+        while (!g_abort && !go) {
             int c = uart_try_get();
             if (c >= 0) {
-                t0 = millis(); wait = 1500u;
+#if UART_DEBUG_EN
+                if (g_boot_tx_on) {
+                    /* 仅交互菜单走这里：排空启动文本后恢复实时阻塞输出，
+                       sensor_watch / gyro_monitor 等诊断不再受队列容量限制。 */
+                    g_boot_tx_on = 0u;
+                    boot_tx_flush();
+                }
+#endif
                 if (c >= '0' && c <= '9') {
                     num = num * 10 + (c - '0');
                     if (num > 99) num = 99;
@@ -2284,27 +4378,105 @@ int main(void)
                     mode = 's';
                 } else if (c == 'o' || c == 'O') {
                     mode = 'o';
+                } else if (c == 'l' || c == 'L') {
+                    print_route_full();
                 } else if (c == 'k' || c == 'K') {
-                    motor_stop();
-                    cal_do();
-                    break;
+                    motor_stop(); cal_do();
+                    uart_str("  back to READY\r\n");
                 } else if (c == 't' || c == 'T') {
                     motor_stop(); motor_test();
-                    uart_str("power cycle to run normally\r\n");
-                    g_abort = 1; break;
+                    uart_str("  back to READY\r\n");
                 } else if (c == 'c' || c == 'C') {
                     motor_stop(); sensor_watch();
+                    uart_str("  back to READY\r\n");
                 } else if (c == 'm' || c == 'M') {
                     g_mirror = (uint8_t)(g_mirror ? 0u : 1u);
                     uart_num("mirror -> ", g_mirror);
                     uart_str("\r\n");
                 } else if (c == 'x' || c == 'X') {
                     uint32_t now = millis();
-                    if (x_cnt && (uint32_t)(now - x_t) < 600u) { g_abort = 1; break; }
-                    x_cnt = 1u; x_t = now;
+                    if (x_cnt && (uint32_t)(now - x_t) < 600u) g_abort = 1;
+                    else { x_cnt = 1u; x_t = now; }
+                } else if (c == 'n' || c == 'N') {
+                    g_odo_src = (uint8_t)(g_odo_src ? 0u : 1u);
+                    uart_str(g_odo_src ? "  odo source -> RIGHT wheel only\r\n" : "  odo source -> both wheels\r\n");
+                } else if (c == 'y' || c == 'Y') {
+                    int k;
+                    motor_stop();
+                    uart_str("  [y] TURN TEST 4 x 90deg (right). Mark the car first!\r\n");
+                    for (k = 0; k < 4; k++) {
+                        uart_num("  test ", k + 1);
+                        uart_str("/4\r\n");
+                        turn_deg(90.0f);
+                        delay_ms(800);
+                    }
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'u' || c == 'U') {
+                    motor_stop(); gyro_monitor();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'q' || c == 'Q') {
+                    motor_stop();
+                    uart_str("  [q] LEFT wheel only +400 for 700ms\r\n");
+                    wheel_test(0, 400, 700);
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'r' || c == 'R') {
+                    motor_stop();
+                    uart_str("  [r] RIGHT wheel only +400 for 700ms\r\n");
+                    wheel_test(400, 0, 700);
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'w' || c == 'W') {
+                    motor_stop();
+                    uart_str("  [w] BOTH wheels, 300 / 520 / 700 pwm, 600ms each\r\n");
+                    wheel_test(300, 300, 600);
+                    delay_ms(250);
+                    wheel_test(520, 520, 600);
+                    delay_ms(250);
+                    wheel_test(700, 700, 600);
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'd' || c == 'D') {
+                    motor_stop(); drive_test();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'i' || c == 'I') {
+                    motor_stop(); diag_static();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'a' || c == 'A') {
+                    g_esl = (int8_t)(-g_esl); enc_state();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'b' || c == 'B') {
+                    g_esr = (int8_t)(-g_esr); enc_state();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'e' || c == 'E') {
+                    g_inv_l = (uint8_t)(g_inv_l ? 0u : 1u); enc_state();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'f' || c == 'F') {
+                    g_inv_r = (uint8_t)(g_inv_r ? 0u : 1u); enc_state();
+                    uart_str("  back to READY\r\n");
+                } else if (c == 'z' || c == 'Z') {
+                    float qa, qb;
+                    motor_stop();
+                    uart_str("  [z] sign check: both wheels +700 for 250ms (raise the car!)\r\n");
+                    odo_drain();
+                    motor_set(700, 700);
+                    delay_ms(250);
+                    motor_stop();
+                    odom_take2(&qa, &qb);
+                    uart_num("  raw L(mm)=", (int32_t)(qa * 10.0f));
+                    uart_num(" R(mm)=", (int32_t)(qb * 10.0f));
+                    uart_str("\r\n");
+                    if (qa < 0.0f) { g_esl = (int8_t)(-g_esl); uart_str("  LEFT  sign flipped\r\n"); }
+                    if (qb < 0.0f) { g_esr = (int8_t)(-g_esr); uart_str("  RIGHT sign flipped\r\n"); }
+                    enc_state();
+                    uart_str("  back to READY\r\n");
                 } else if (c == 'g' || c == 'G') {
-                    break;                     /* start right now */
+                    go = 1;
                 }
+                hold = 1;                   /* any key cancels the auto start */
+            }
+            if (g_abort || go) break;
+            if (!hold && (uint32_t)(millis() - t0) >= AUTO_START_MS) break;
+            if (hold && !hold_once) {
+                hold_once = 1;
+                uart_str("auto start cancelled, press g to run\r\n");
             }
             led_set(((millis() / 100u) & 1u) ? 0 : 1);
             delay_ms(5);
@@ -2330,11 +4502,16 @@ int main(void)
     uart_num("  start elem=", g_start_elem);
     if (g_only_elem) uart_str("  (this elem only)\r\n");
     else             uart_str("  (to the end)\r\n");
-    uart_str("--- GO ---\r\n");
-    delay_ms(LEG_SETTLE_MS);
+    uart_str("--- GO --- boot_ms=");
+    uart_int((int32_t)(millis() - t_boot));
+    uart_str("\r\n");
+    runlog_begin();              /* compact pending boot TX; runtime log goes to RAM */
+    /* Fast boot: no pre-run settle wait; run_cm starts the launch kick at once. */
 
     g_odo_total = 0.0f;
+#if UART_DEBUG_EN
     t_start = millis();
+#endif
 
     i_start = g_start_elem - 1;
     if (i_start < 0) i_start = 0;
@@ -2342,32 +4519,39 @@ int main(void)
     i_end = g_only_elem ? (i_start + 1) : LEG_N;
 
     for (i = i_start; i < i_end && rc > 0; i++) {
-        const Leg *lg = &LEGS[i];
+        const Leg *lg = &active_legs()[i];
         uint8_t seg = (uint8_t)(i + 1);
         float odo0 = odo_total_cm();
         float walked;
+
+        /* 提速 1：纯占位空段（cm=0 且 turn=0，且不是九宫格/终点）直接跳过：
+         * 不执行 run_cm(0)、不打印、不付段尾/段间等待。第 2、17 段即此类。 */
+        if (lg->cm == 0u && lg->turn == 0 && seg != LEG_GRID && seg != LEG_END) continue;
 
         elem_print(seg);
         odo_drain();          /* 上一动作残留不计入本段 */
 
         if (seg == LEG_GRID) {
             rc = grid_run();                        /* 九宫格：planner 自己走完 */
-        } else if (seg == LEG_FORK) {
-            rc = fork_run(FORK_BRANCH);             /* 三叉：分支转角 + 找线 */
         } else if (seg == LEG_END) {
             rc = 1;
-        } else if (seg == LEG_RING1 || seg == LEG_RING2) {
-            rc = run_cm((float)lg->cm, RM_RING, seg);   /* 延用旧环岛代码 */
-            if (rc > 0) { if (scan_find_line("after ring") == 0) rc = 0; }
-        } else if (seg == LEG_SPRINT) {
-            rc = run_cm((float)lg->cm, RM_SPRINT, seg);
         } else {
-            rc = run_cm((float)lg->cm, zone_mode(seg), seg);   /* FOLLOW / BLIND / DUAL */
+            rc = run_cm((float)lg->cm, (uint8_t)(seg == LEG_SPRINT ? 1u : 0u), seg);
         }
 
-        if (rc > 0 && lg->turn != 0) rc = turn_exec((float)lg->turn);
+        if (rc > 0 && lg->turn != 0) {
+            rc = turn_exec((float)lg->turn);
+            /* 每次段末转向后先重新找线（线就在车头下时立即返回）。
+             * 仅第 1 段和第 19 段的转弯额外套用九宫格的 grid_center_line()：
+             * 原地小脉冲把线拉到传感器条正中；其余段保持原行为。 */
+            if (rc > 0 && SCAN_AFTER_TURN) rc = scan_find_line("after turn");
+            if (rc > 0 && SCAN_AFTER_TURN && (seg == 1u || seg == 19u)) {
+                if (!grid_center_line()) { rc = 0; }   /* x 打断 */
+            }
+        }
 
         walked = odo_total_cm() - odo0;
+        (void)walked;           /* per-element report is a no-op with UART off */
         uart_str("  ");
         uart_str(rc > 0 ? "ok" : (rc == 0 ? "ABORT" : "FAIL"));
         uart_str(", walked=");
@@ -2384,6 +4568,10 @@ int main(void)
     }
 
     motor_stop();
+#if UART_DEBUG_EN
+    t_run_s = (millis() - t_start) / 1000u;   /* 提速 1：停车即冻结成绩，不含赛后补发日志时间 */
+#endif
+    runlog_dump();                            /* 把运行期缓冲的日志一次性补发，诊断不丢 */
 
     uart_str("\r\nSTOP code=");
     uart_int(rc > 0 ? 8 : (rc == 0 ? 7 : (int32_t)(g_stop_code ? g_stop_code : 9)));
@@ -2394,7 +4582,7 @@ int main(void)
 
     uart_num("total=", (int32_t)odo_total_cm());
     uart_str("cm, time=");
-    uart_int((int32_t)((millis() - t_start) / 1000u));
+    uart_int((int32_t)t_run_s);
     uart_str("s\r\n");
     uart_str("=== halted, power cycle to run again ===\r\n");
 
